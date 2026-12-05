@@ -221,6 +221,17 @@ export class PaymentService {
     return true;
   }
 
+  private async syncConfirmedBookingDownstream(bookingId: string) {
+    await Promise.allSettled([
+      this.companionClient?.syncBookingToAdmin({
+        bookingId,
+        status: 'confirmed',
+        paymentStatus: 'completed',
+      }),
+      this.companionClient?.syncBookingPaymentStatus(bookingId, 'paid'),
+    ]);
+  }
+
   private async bookingPaymentConfirmed(order: CustomerRazorpayOrder) {
     if (!order.bookingId) return true;
     const booking = await this.prisma.customerBooking.findFirst({
@@ -343,15 +354,7 @@ export class PaymentService {
       await this.settleCapturedPayment(tx, order, simPaymentId);
     });
 
-    try {
-      await this.companionClient?.syncBookingToAdmin({
-        bookingId,
-        status: 'confirmed',
-        paymentStatus: 'completed',
-      });
-    } catch (e: any) {
-      this.logger.warn(`Failed to sync booking ${bookingId} to Admin: ${e?.message}`);
-    }
+    await this.syncConfirmedBookingDownstream(bookingId);
 
     this.logger.log(`[Payment] Customer ${customerId} completed payment for booking ${bookingId}`);
 
@@ -406,13 +409,7 @@ export class PaymentService {
       });
 
       if (order.bookingId) {
-        try {
-          await this.companionClient?.syncBookingToAdmin({
-            bookingId: order.bookingId,
-            status: 'confirmed',
-            paymentStatus: 'completed',
-          });
-        } catch {}
+        await this.syncConfirmedBookingDownstream(order.bookingId);
       }
 
       return {
@@ -470,6 +467,9 @@ export class PaymentService {
       return this.settleCapturedPayment(tx, order, razorpay_payment_id);
     });
     const bookingConfirmed = await this.bookingPaymentConfirmed(order);
+    if (bookingConfirmed && order.bookingId) {
+      await this.syncConfirmedBookingDownstream(order.bookingId);
+    }
 
     return {
       message: !bookingConfirmed
@@ -694,6 +694,12 @@ export class PaymentService {
       const processed = await this.prisma.$transaction(async (tx) => {
         return this.settleCapturedPayment(tx, order, paymentId);
       });
+      if (processed && order.bookingId) {
+        const bookingConfirmed = await this.bookingPaymentConfirmed(order);
+        if (bookingConfirmed) {
+          await this.syncConfirmedBookingDownstream(order.bookingId);
+        }
+      }
       return { received: true, event: payload.event, processed };
     }
 

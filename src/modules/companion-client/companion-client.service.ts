@@ -635,4 +635,33 @@ export class CompanionClientService {
       return false;
     }
   }
+
+  // ── POST /api/v1/internal/companion/requests/:bookingId/payment-status ──
+  async syncBookingPaymentStatus(
+    bookingId: string,
+    paymentStatus: 'pending' | 'paid' | 'failed' | 'refunded',
+  ) {
+    const correlationId = crypto.randomUUID();
+    const endpoint = `${this.companionApiUrl}/api/v1/internal/companion/requests/${encodeURIComponent(bookingId)}/payment-status`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify({ paymentStatus }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Failed to sync payment status for ${bookingId}: ${res.status}`,
+        );
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      this.logger.warn(
+        `[CompanionClient] [${correlationId}] Error syncing payment status to companion backend: ${err?.message || err}`,
+      );
+      return false;
+    }
+  }
 }
