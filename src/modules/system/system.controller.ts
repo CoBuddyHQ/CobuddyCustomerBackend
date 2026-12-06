@@ -60,43 +60,167 @@ export const ADMIN_VALUES = {
 export class SystemController {
   constructor(@Optional() private readonly companionClient?: CompanionClientService) {}
 
+  static buildLiveAdminValues(bundle: any) {
+    if (!bundle) return ADMIN_VALUES;
+    const sys = bundle.systemConfig || {};
+    const defs = bundle.defaults || {};
+    const placeTypes = Array.isArray(bundle.placeTypes) ? bundle.placeTypes : [];
+    const allowedPlaceTypes =
+      placeTypes.length > 0
+        ? placeTypes
+            .filter((p: any) => p.isAllowed !== false)
+            .map((p: any) => String(p.typeName || p.code || '').toLowerCase())
+            .filter(Boolean)
+        : ADMIN_VALUES.venue.allowedPlaceTypes;
+
+    return {
+      ...ADMIN_VALUES,
+      walletBalanceLimits: {
+        nonKycMax:
+          sys.walletBalanceLimits?.nonKycMax ??
+          defs.nonKycMaxWalletBalance ??
+          ADMIN_VALUES.walletBalanceLimits.nonKycMax,
+        kycVerifiedMax: sys.walletBalanceLimits?.kycVerifiedMax ?? null,
+      },
+      wallet: {
+        maxWalletBalance: sys.wallet?.maxWalletBalance ?? 50000,
+      },
+      commission: {
+        minimumWithdrawalAmount:
+          sys.commission?.minimumWithdrawalAmount ?? ADMIN_VALUES.commission.minimumWithdrawalAmount,
+        minimumPayoutThreshold: sys.commission?.minimumPayoutThreshold ?? 100,
+        serviceFee:
+          sys.pricing?.flatServiceFeeAmount ??
+          defs.serviceFeePerBooking ??
+          ADMIN_VALUES.commission.serviceFee,
+        platformFeePercentage:
+          sys.commission?.platformFeePercentage ??
+          defs.platformFeePercent ??
+          defs.platformCommissionRate ??
+          ADMIN_VALUES.commission.platformFeePercentage,
+        paymentGatewayFeePercentage: sys.commission?.paymentGatewayFeePercentage ?? 2,
+        taxPercentage: sys.commission?.taxPercentage ?? ADMIN_VALUES.commission.taxPercentage,
+      },
+      pricing: {
+        baseHourlyRateLimit: sys.pricing?.baseHourlyRateLimit ?? { min: 200, max: 2000 },
+        specialEventMultiplierLimit: sys.pricing?.specialEventMultiplierLimit ?? 2.0,
+        cancellationFeePercentage:
+          sys.pricing?.cancellationFeePercentage ??
+          defs.cancellationFeePercentage ??
+          ADMIN_VALUES.pricing.cancellationFeePercentage,
+        flatServiceFeeAmount: sys.pricing?.flatServiceFeeAmount ?? 50,
+        newCitySuggestedRateFallback: sys.pricing?.newCitySuggestedRateFallback ?? { min: 500, max: 900 },
+      },
+      serviceHours: {
+        openTime: sys.serviceHours?.openTime ?? defs.serviceHoursOpen ?? '08:00',
+        closeTime: sys.serviceHours?.closeTime ?? defs.serviceHoursClose ?? '23:00',
+      },
+      safety: {
+        sosHoldToTriggerSeconds: sys.safety?.sosHoldToTriggerSeconds ?? 3,
+      },
+      customerInterestSelectionLimits: sys.customerInterestSelectionLimits ?? { min: 3, max: 10 },
+      companionCategorySelectionLimits: sys.companionCategorySelectionLimits ?? { min: 1, max: 3 },
+      companionServiceAreaLimits: sys.companionServiceAreaLimits ?? { min: 1, max: 8 },
+      booking: sys.booking ?? { overlappingSessionConflictDetection: true },
+      venue: {
+        ...ADMIN_VALUES.venue,
+        allowedPlaceTypes,
+        items: placeTypes,
+      },
+      cities: bundle.cities || [],
+      areas: bundle.areas || [],
+      interests:
+        Array.isArray(bundle.interests) && bundle.interests.length > 0
+          ? bundle.interests
+          : ADMIN_VALUES.activityCategories,
+      languages: bundle.languages || [],
+      spokenLanguages:
+        Array.isArray(bundle.languages) && bundle.languages.length > 0
+          ? bundle.languages
+          : ADMIN_VALUES.spokenLanguages,
+      appLanguages: bundle.appLanguages || [],
+      ticketCategories:
+        Array.isArray(bundle.ticketCategories) && bundle.ticketCategories.length > 0
+          ? bundle.ticketCategories
+          : ADMIN_VALUES.ticketCategories,
+      incidentTypes:
+        Array.isArray(bundle.incidentTypes) && bundle.incidentTypes.length > 0
+          ? bundle.incidentTypes
+          : ADMIN_VALUES.incidentTypes,
+      reviewTags:
+        Array.isArray(bundle.reviewTags) && bundle.reviewTags.length > 0
+          ? bundle.reviewTags
+          : ADMIN_VALUES.reviewTags,
+      disputeReasons:
+        Array.isArray(bundle.disputeReasons) && bundle.disputeReasons.length > 0
+          ? bundle.disputeReasons
+          : ADMIN_VALUES.disputeReasons,
+      cancellationReasons:
+        Array.isArray(bundle.cancellationReasons) && bundle.cancellationReasons.length > 0
+          ? bundle.cancellationReasons
+          : ADMIN_VALUES.cancellationReasons,
+      kycDocumentTypes: bundle.kycDocumentTypes || [],
+      kycDocTypes:
+        Array.isArray(bundle.kycDocumentTypes) && bundle.kycDocumentTypes.length > 0
+          ? bundle.kycDocumentTypes
+          : ADMIN_VALUES.kycDocTypes,
+      notificationCategories:
+        Array.isArray(bundle.notificationCategories) && bundle.notificationCategories.length > 0
+          ? bundle.notificationCategories
+          : ADMIN_VALUES.notificationCategories,
+      placeTypes,
+      communicationStyles: bundle.communicationStyles || [],
+      activityPaces: bundle.activityPaces || [],
+      sessionDurations: bundle.sessionDurations || [],
+      venues: bundle.venues || [],
+      specialEvents: bundle.specialEvents || [],
+      publishedPolicies: bundle.publishedPolicies || [],
+      cityLaunches: bundle.cityLaunches || [],
+      discoveryUi: bundle.discoveryUi || null,
+      legalSettings: bundle.legalSettings || null,
+      systemConfig: bundle.systemConfig || null,
+      appConfig: bundle.appConfig || null,
+      defaults: bundle.defaults || null,
+    };
+  }
+
   @Get('config')
   @ApiOperation({ summary: 'Get remote system configurations (force update, maintenance, legal URLs)' })
   async getConfig() {
     const bundle = await this.companionClient?.getMasterDataBundle().catch(() => null);
-    const defaults = bundle?.defaults;
+    const appCfg = bundle?.appConfig || {};
+    const legal = bundle?.legalSettings || {};
+    const policies = Array.isArray(bundle?.publishedPolicies) ? bundle.publishedPolicies : [];
+    const findPolicyUrl = (key: string, fallback: string) => {
+      if (key === 'TERMS_OF_SERVICE' && legal.termsUrl) return legal.termsUrl;
+      if (key === 'PRIVACY_POLICY' && legal.privacyUrl) return legal.privacyUrl;
+      return fallback;
+    };
+
     return {
-      minAppVersion: '1.0.0',
-      currentAppVersion: '1.0.0',
-      forceUpdate: false,
-      isMaintenanceMode: false,
-      maintenanceMessage: 'We are currently performing scheduled maintenance. Please check back shortly.',
-      supportEmail: 'support@cobuddy.club',
-      supportPhone: '+91 80000 12345',
+      minAppVersion: appCfg.minVersionAndroid || '1.0.0',
+      currentAppVersion: appCfg.minVersionAndroid || '1.0.0',
+      forceUpdate: Boolean(appCfg.forceUpdateAndroid || appCfg.forceUpdateIos),
+      forceUpdateAndroid: Boolean(appCfg.forceUpdateAndroid),
+      forceUpdateIos: Boolean(appCfg.forceUpdateIos),
+      minVersionAndroid: appCfg.minVersionAndroid || '1.0.0',
+      minVersionIos: appCfg.minVersionIos || '1.0.0',
+      isMaintenanceMode: Boolean(appCfg.maintenanceMode),
+      maintenanceMode: Boolean(appCfg.maintenanceMode),
+      maintenanceMessage:
+        appCfg.maintenanceMessage ||
+        'We are currently performing scheduled maintenance. Please check back shortly.',
+      maxDailyBookingsPerUser: appCfg.maxDailyBookingsPerUser ?? 5,
+      supportEmail: legal.contactEmail || 'support@cobuddy.club',
+      supportPhone: legal.supportPhone || '+91 80000 12345',
       policyUrls: {
-        privacy: 'https://cobuddy.club/privacy',
-        terms: 'https://cobuddy.club/terms',
+        privacy: findPolicyUrl('PRIVACY_POLICY', 'https://cobuddy.club/privacy'),
+        terms: findPolicyUrl('TERMS_OF_SERVICE', 'https://cobuddy.club/terms'),
         safety: 'https://cobuddy.club/safety',
         communityGuidelines: 'https://cobuddy.club/guidelines',
       },
-      adminValues: {
-        ...ADMIN_VALUES,
-        walletBalanceLimits: {
-          nonKycMax: defaults?.nonKycMaxWalletBalance ?? ADMIN_VALUES.walletBalanceLimits.nonKycMax,
-        },
-        commission: {
-          minimumWithdrawalAmount: ADMIN_VALUES.commission.minimumWithdrawalAmount,
-          serviceFee: defaults?.serviceFeePerBooking ?? ADMIN_VALUES.commission.serviceFee,
-          platformFeePercentage: defaults?.platformCommissionRate ?? ADMIN_VALUES.commission.platformFeePercentage,
-          taxPercentage: ADMIN_VALUES.commission.taxPercentage,
-        },
-        pricing: {
-          cancellationFeePercentage: defaults?.cancellationFeePercentage ?? ADMIN_VALUES.pricing.cancellationFeePercentage,
-        },
-        cities: bundle?.cities || [],
-        interests: bundle?.interests || [],
-        languages: bundle?.languages || [],
-      },
+      publishedPolicies: policies,
+      adminValues: SystemController.buildLiveAdminValues(bundle),
     };
   }
 
@@ -105,29 +229,15 @@ export class SystemController {
   getMasterData() {
     const bundle = this.companionClient?.getCachedMasterBundle();
     if (!bundle) return ADMIN_VALUES;
-
-    return {
-      ...ADMIN_VALUES,
-      cities: bundle.cities || [],
-      interests: (bundle.interests && bundle.interests.length > 0) ? bundle.interests : ADMIN_VALUES.activityCategories,
-      spokenLanguages: (bundle.languages && bundle.languages.length > 0) ? bundle.languages.map((l: any) => l.code) : ADMIN_VALUES.spokenLanguages,
-      defaults: bundle.defaults,
-    };
+    return SystemController.buildLiveAdminValues(bundle);
   }
 
   @Get('master-data/live')
   @ApiOperation({ summary: 'Fetch fresh master data directly from Admin' })
   async getLiveMasterData() {
-    const bundle = await this.companionClient?.getMasterDataBundle().catch(() => null);
+    const bundle = await this.companionClient?.getMasterDataBundle(true).catch(() => null);
     if (!bundle) return ADMIN_VALUES;
-
-    return {
-      ...ADMIN_VALUES,
-      cities: bundle.cities || [],
-      interests: (bundle.interests && bundle.interests.length > 0) ? bundle.interests : ADMIN_VALUES.activityCategories,
-      spokenLanguages: (bundle.languages && bundle.languages.length > 0) ? bundle.languages.map((l: any) => l.code) : ADMIN_VALUES.spokenLanguages,
-      defaults: bundle.defaults,
-    };
+    return SystemController.buildLiveAdminValues(bundle);
   }
 
   @Get('status')

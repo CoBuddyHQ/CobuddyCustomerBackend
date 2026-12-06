@@ -485,13 +485,20 @@ export class CompanionClientService {
   }
 
   private cachedMasterBundle: any = null;
+  private cachedMasterBundleExpiresAt = 0;
+  private readonly masterBundleTtlMs = 5000;
 
   getCachedMasterBundle(): any {
     return this.cachedMasterBundle;
   }
 
   // ── GET /api/internal/master-data/bundle (Admin Backend) ─────────────────────
-  async getMasterDataBundle() {
+  async getMasterDataBundle(refresh?: boolean) {
+    const now = Date.now();
+    if (!refresh && this.cachedMasterBundle && this.cachedMasterBundleExpiresAt > now) {
+      return this.cachedMasterBundle;
+    }
+
     const correlationId = crypto.randomUUID();
     const endpoint = `${this.adminApiUrl}/api/internal/master-data/bundle`;
     try {
@@ -502,8 +509,11 @@ export class CompanionClientService {
       if (!res.ok) return this.cachedMasterBundle;
       const body: any = await res.json().catch(() => null);
       const data = body?.data || body || null;
-      if (data) this.cachedMasterBundle = data;
-      return data;
+      if (data) {
+        this.cachedMasterBundle = data;
+        this.cachedMasterBundleExpiresAt = Date.now() + this.masterBundleTtlMs;
+      }
+      return data ?? this.cachedMasterBundle;
     } catch {
       return this.cachedMasterBundle;
     }

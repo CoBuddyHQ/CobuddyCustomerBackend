@@ -127,7 +127,7 @@ export class DiscoveryController {
     summary: 'Get list of available booking activities and pricing',
   })
   getActivities() {
-    return this.discoveryService.getActivities();
+    return this.discoveryService.getLiveActivities();
   }
 
   @Get('venues')

@@ -3,23 +3,35 @@ import {
   NotFoundException,
   BadRequestException,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CompanionClientService } from '../companion-client/companion-client.service';
 
 @Injectable()
 export class WalletService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly companionClient?: CompanionClientService,
+  ) {}
 
   async getBalance(customerId: string) {
-    const wallet = await this.prisma.customerWallet.findUnique({
-      where: { customerId },
-    });
+    const [wallet, customer, bundle] = await Promise.all([
+      this.prisma.customerWallet.findUnique({ where: { customerId } }),
+      this.prisma.customer.findUnique({
+        where: { id: customerId },
+        select: { kycStatus: true },
+      }),
+      this.companionClient?.getMasterDataBundle?.().catch(() => null) ?? Promise.resolve(null),
+    ]);
     if (!wallet) throw new NotFoundException('Wallet not found');
 
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: customerId },
-      select: { kycStatus: true },
-    });
+    const nonKycMax = Number(
+      bundle?.systemConfig?.walletBalanceLimits?.nonKycMax ??
+        bundle?.defaults?.nonKycMaxWalletBalance ??
+        10000,
+    );
+    const kycVerifiedMax = bundle?.systemConfig?.walletBalanceLimits?.kycVerifiedMax ?? null;
 
     return {
       balance: wallet.balance,
@@ -27,8 +39,7 @@ export class WalletService {
       escrowHeld: wallet.escrowHeld,
       currency: wallet.currency,
       kycStatus: customer?.kycStatus ?? 'unverified',
-      // KYC limit rule: unverified = ₹10,000 max
-      kycLimit: customer?.kycStatus !== 'verified' ? 10000 : null,
+      kycLimit: customer?.kycStatus !== 'verified' ? nonKycMax : kycVerifiedMax,
     };
   }
 

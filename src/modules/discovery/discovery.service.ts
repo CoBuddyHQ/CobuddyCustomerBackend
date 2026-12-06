@@ -3,14 +3,15 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionFilterDto } from './dto/discovery.dto';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { ACTIVITY_CATEGORIES } from '../../common/constants/activity-catalog';
+import { SystemController } from '../system/system.controller';
 
 export { CompanionFilterDto };
+
+const CATEGORY_COLORS = ['#D4AF37', '#E11D48', '#10B981', '#3B82F6', '#8B5CF6', '#F59E0B', '#EC4899'];
 
 @Injectable()
 export class DiscoveryService {
   private readonly logger = new Logger(DiscoveryService.name);
-  private masterDataCache: any = null;
-  private masterDataExpiresAt = 0;
 
   constructor(
     private prisma: PrismaService,
@@ -18,39 +19,13 @@ export class DiscoveryService {
   ) {}
 
   async getMasterData(refresh?: boolean) {
-    const now = Date.now();
-    if (!refresh && this.masterDataCache && this.masterDataExpiresAt > now) {
-      return this.masterDataCache;
-    }
-
-    const adminUrl = (process.env.ADMIN_API_URL || 'http://admin-backend:4000').replace(/\/+$/, '');
-    const internalSecret = process.env.INTERNAL_SERVICE_SECRET || '';
-
-    try {
-      const res = await fetch(`${adminUrl}/api/internal/master-data/bundle`, {
-        method: 'GET',
-        headers: {
-          'X-Internal-Service-Key': internalSecret,
-        },
-        signal: AbortSignal.timeout(5000),
-      });
-
-      if (res.ok) {
-        const body: any = await res.json();
-        const data = body?.data || body;
-        this.masterDataCache = data;
-        this.masterDataExpiresAt = now + 30 * 1000;
-        return data;
-      }
-    } catch (err: any) {
-      this.logger.warn(`Failed to fetch master data bundle from Admin: ${err?.message}`);
-    }
-
-    if (this.masterDataCache) {
-      return this.masterDataCache;
+    const bundle = await this.companionClient.getMasterDataBundle(refresh).catch(() => null);
+    if (bundle) {
+      return SystemController.buildLiveAdminValues(bundle);
     }
 
     return {
+      ...SystemController.buildLiveAdminValues(null),
       cities: [],
       areas: [],
       interests: ACTIVITY_CATEGORIES,
@@ -228,6 +203,7 @@ export class DiscoveryService {
         name: i.name,
         icon: i.icon || 'star-outline',
         category: (i.category || 'general').toLowerCase(),
+        multiplier: Number(i.multiplier ?? i.basePriceMultiplier ?? 1) || 1,
       }));
     }
     return [
@@ -295,11 +271,38 @@ export class DiscoveryService {
   }
 
   getActivities() {
+    const cached = this.companionClient?.getCachedMasterBundle?.();
+    if (Array.isArray(cached?.interests) && cached.interests.length > 0) {
+      return cached.interests.map((i: any) => ({
+        id: i.id,
+        defaultTitle: this.extractLabel(i.name) || i.id,
+        icon: i.icon || 'star-outline',
+        multiplier: Number(i.multiplier ?? i.basePriceMultiplier ?? 1) || 1,
+      }));
+    }
     return ACTIVITY_CATEGORIES.map(({ id, title, icon }) => ({
       id,
       defaultTitle: title,
       icon,
     }));
+  }
+
+  async getLiveActivities() {
+    const bundle = await this.companionClient?.getMasterDataBundle?.().catch(() => null);
+    if (Array.isArray(bundle?.interests) && bundle.interests.length > 0) {
+      return bundle.interests.map((i: any) => {
+        const labelText = this.extractLabel(i.name) || i.id;
+        return {
+          id: i.id,
+          name: labelText,
+          defaultTitle: labelText,
+          icon: i.icon || 'star-outline',
+          category: (i.category || 'activity').toLowerCase(),
+          multiplier: Number(i.multiplier ?? i.basePriceMultiplier ?? 1) || 1,
+        };
+      });
+    }
+    return this.getActivities();
   }
 
   async getHomeData(customerId?: string) {
@@ -360,25 +363,7 @@ export class DiscoveryService {
       activeBooking = activeBookingRes;
     }
 
-    const categories = [
-      {
-        id: 'coffee',
-        title: 'Coffee Meetups',
-        icon: 'coffee',
-        color: '#D4AF37',
-      },
-      { id: 'movie', title: 'Movie Buffs', icon: 'movie', color: '#E11D48' },
-      { id: 'city', title: 'City Walk', icon: 'map-marker', color: '#10B981' },
-      { id: 'study', title: 'Study Buddy', icon: 'book', color: '#3B82F6' },
-      {
-        id: 'shopping',
-        title: 'Shopping & Lifestyle',
-        icon: 'shopping',
-        color: '#8B5CF6',
-      },
-    ];
-
-    const [featuredCompanions, campaignsRes] = await Promise.all([
+    const [featuredCompanions, campaignsRes, bundle] = await Promise.all([
       this.getFeaturedCompanions(customerId),
       this.companionClient
         .getCampaigns(customerProfile?.city ?? undefined)
@@ -386,11 +371,46 @@ export class DiscoveryService {
           this.logger.warn('Campaign feed unavailable');
           return { success: false, campaigns: [] };
         }),
+      this.companionClient.getMasterDataBundle?.().catch(() => null) ?? Promise.resolve(null),
     ]);
+
+    const maxFeatured = Number(bundle?.discoveryUi?.maxFeaturedCompanions);
+    const boundedFeatured =
+      Number.isFinite(maxFeatured) && maxFeatured > 0
+        ? featuredCompanions.slice(0, maxFeatured)
+        : featuredCompanions;
+
+    const categories =
+      Array.isArray(bundle?.interests) && bundle.interests.length > 0
+        ? bundle.interests.map((interest: any, idx: number) => ({
+            id: interest.id,
+            title: this.extractLabel(interest.name) || interest.id,
+            icon: interest.icon || 'star-outline',
+            color: CATEGORY_COLORS[idx % CATEGORY_COLORS.length],
+            category: interest.category,
+            multiplier: Number(interest.multiplier ?? interest.basePriceMultiplier ?? 1) || 1,
+          }))
+        : [
+            {
+              id: 'coffee',
+              title: 'Coffee Meetups',
+              icon: 'coffee',
+              color: '#D4AF37',
+            },
+            { id: 'movie', title: 'Movie Buffs', icon: 'movie', color: '#E11D48' },
+            { id: 'city', title: 'City Walk', icon: 'map-marker', color: '#10B981' },
+            { id: 'study', title: 'Study Buddy', icon: 'book', color: '#3B82F6' },
+            {
+              id: 'shopping',
+              title: 'Shopping & Lifestyle',
+              icon: 'shopping',
+              color: '#8B5CF6',
+            },
+          ];
 
     const durationMs = Date.now() - startTime;
     this.logger.log(
-      `[Customer Home API] GET /api/v1/discovery/home | customer: ${customerId ? 'authenticated' : 'guest'} | categories: ${categories.length} | featuredCompanions: ${featuredCompanions.length} | campaigns: ${campaignsRes.campaigns.length} | unreadNotifs: ${unreadNotificationCount} | upcomingBookings: ${upcomingBookingCount} | duration: ${durationMs}ms`,
+      `[Customer Home API] GET /api/v1/discovery/home | customer: ${customerId ? 'authenticated' : 'guest'} | categories: ${categories.length} | featuredCompanions: ${boundedFeatured.length} | campaigns: ${campaignsRes.campaigns.length} | unreadNotifs: ${unreadNotificationCount} | upcomingBookings: ${upcomingBookingCount} | duration: ${durationMs}ms`,
     );
 
     return {
@@ -398,9 +418,11 @@ export class DiscoveryService {
       data: {
         profile: customerProfile,
         categories,
-        featuredCompanions,
+        featuredCompanions: boundedFeatured,
         campaigns: campaignsRes.campaigns || [],
         campaignsAvailable: campaignsRes.success,
+        specialEvents: Array.isArray(bundle?.specialEvents) ? bundle.specialEvents : [],
+        discoveryUi: bundle?.discoveryUi || null,
         quickAccess: {
           notificationCount: unreadNotificationCount,
           bookingCount: upcomingBookingCount,
@@ -431,8 +453,8 @@ export class DiscoveryService {
       if (a?.id && label) areaNameById.set(a.id, label);
     }
 
-    let venues: any[] = (bundle?.venues && bundle.venues.length > 0)
-      ? bundle.venues.map((v: any) => ({
+    let venues: any[] = bundle
+      ? (bundle.venues || []).map((v: any) => ({
           ...v,
           ...(v.cityId && cityNameById.has(v.cityId) ? { city: cityNameById.get(v.cityId) } : {}),
           ...(v.areaId && areaNameById.has(v.areaId) ? { area: areaNameById.get(v.areaId) } : {}),
@@ -469,7 +491,12 @@ export class DiscoveryService {
     ];
 
     if (cityId) {
-      venues = venues.filter((v: any) => v.cityId === cityId);
+      const targetCity = cityId.trim().toLowerCase();
+      venues = venues.filter(
+        (v: any) =>
+          v.cityId === cityId ||
+          String(v.city || '').trim().toLowerCase() === targetCity,
+      );
     }
     if (placeType) {
       const ptUpper = placeType.toUpperCase();

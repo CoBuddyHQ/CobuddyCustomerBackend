@@ -36,11 +36,13 @@ export class BookingService {
   ) {}
 
   async getBookingQuote(dto: BookingPriceQuoteDto) {
-    return this.calculateAuthoritativePricing(
-      dto.companionId,
-      dto.activityId,
-      Number(dto.durationHours),
-    );
+    const { _bundle: _ignored, ...quote } =
+      await this.calculateAuthoritativePricing(
+        dto.companionId,
+        dto.activityId,
+        Number(dto.durationHours),
+      );
+    return quote;
   }
 
   private async calculateAuthoritativePricing(
@@ -55,7 +57,29 @@ export class BookingService {
     ) {
       throw new BadRequestException('Duration must be between 1 and 8 hours.');
     }
-    const multiplier = ACTIVITY_MULTIPLIERS[activityId];
+    const normalizedAct = (activityId || '').trim();
+    const staticMultiplier = ACTIVITY_MULTIPLIERS[normalizedAct];
+    let bundle: any = null;
+    let multiplier = staticMultiplier;
+
+    if (multiplier === undefined || this.companionClient?.getMasterDataBundle) {
+      bundle = await this.companionClient?.getMasterDataBundle?.().catch(() => null) ?? null;
+    }
+
+    if (Array.isArray(bundle?.interests)) {
+      const matched = bundle.interests.find(
+        (i: any) =>
+          i?.id === normalizedAct ||
+          this.extractCityLabel(i?.name).toLowerCase() === normalizedAct.toLowerCase(),
+      );
+      if (matched) {
+        const liveMult = Number(matched.multiplier ?? matched.basePriceMultiplier ?? 1);
+        if (Number.isFinite(liveMult) && liveMult > 0) {
+          multiplier = liveMult;
+        }
+      }
+    }
+
     if (multiplier === undefined) {
       throw new BadRequestException(
         'A supported activity is required to calculate booking pricing.',
@@ -86,10 +110,24 @@ export class BookingService {
       );
     }
 
+    const liveFeePct = Number(
+      bundle?.systemConfig?.commission?.platformFeePercentage ??
+        bundle?.defaults?.platformFeePercent,
+    );
+    const liveTaxPct = Number(bundle?.systemConfig?.commission?.taxPercentage);
+    const feeFraction =
+      Number.isFinite(liveFeePct) && liveFeePct >= 0
+        ? liveFeePct / 100
+        : PLATFORM_FEE_PERCENT;
+    const taxFraction =
+      Number.isFinite(liveTaxPct) && liveTaxPct >= 0
+        ? liveTaxPct / 100
+        : TAX_PERCENT;
+
     const baseRate = hourlyRate * multiplier;
     const baseTotal = Math.round(baseRate * durationHours);
-    const platformFee = Math.round(baseTotal * PLATFORM_FEE_PERCENT);
-    const taxAmount = Math.round(baseTotal * TAX_PERCENT);
+    const platformFee = Math.round(baseTotal * feeFraction);
+    const taxAmount = Math.round(baseTotal * taxFraction);
     return {
       currency: 'INR',
       durationHours,
@@ -99,6 +137,7 @@ export class BookingService {
       platformFee,
       taxAmount,
       totalAmount: baseTotal + platformFee + taxAmount,
+      _bundle: bundle,
     };
   }
 
@@ -318,17 +357,38 @@ export class BookingService {
 
     const timeStr = dto.time;
     const activityTitle = dto.activityName;
-
-    // Double-booking conflict check — return 409 Conflict if companion already booked for overlapping active session
-    const conflictingActiveSession =
-      await this.prisma.customerBooking.findFirst({
+    const liveBundle = pricing._bundle;
+    const maxDaily = Number(liveBundle?.appConfig?.maxDailyBookingsPerUser);
+    if (Number.isFinite(maxDaily) && maxDaily > 0 && this.prisma.customerBooking?.count) {
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const todayCount = await this.prisma.customerBooking.count({
         where: {
-          companionId: dto.companionId,
-          date: startDate,
-          time: timeStr,
-          status: { in: ['accepted', 'confirmed', 'in_progress'] },
+          customerId,
+          createdAt: { gte: dayStart },
+          status: { notIn: ['cancelled', 'declined', 'expired'] },
         },
       });
+      if (todayCount >= maxDaily) {
+        throw new BadRequestException(
+          `Daily booking limit reached (${maxDaily} bookings per day).`,
+        );
+      }
+    }
+
+    // Double-booking conflict check — return 409 Conflict if companion already booked for overlapping active session
+    const enforceConflictCheck =
+      liveBundle?.systemConfig?.booking?.overlappingSessionConflictDetection !== false;
+    const conflictingActiveSession = enforceConflictCheck
+      ? await this.prisma.customerBooking.findFirst({
+          where: {
+            companionId: dto.companionId,
+            date: startDate,
+            time: timeStr,
+            status: { in: ['accepted', 'confirmed', 'in_progress'] },
+          },
+        })
+      : null;
 
     if (conflictingActiveSession) {
       throw new ConflictException(
