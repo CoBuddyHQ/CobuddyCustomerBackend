@@ -474,3 +474,57 @@ describe('BookingService counter-offer coordination', () => {
     expect(applyStatus).not.toHaveBeenCalled();
   });
 });
+
+describe('BookingService Admin sync payload city resolution', () => {
+  it('resolves an active Admin city via companion profile when venueCity is empty and customer city is unmapped', async () => {
+    const prisma = {
+      customerBooking: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'booking-legacy',
+          status: 'completed',
+          customerId: 'customer-1',
+          companionId: 'companion-1',
+          companionName: 'Vhg',
+          activityName: 'Gaming',
+          venueName: 'Starbucks Reserve - Indiranagar',
+          venueCity: '',
+          venueArea: '',
+          durationHours: 2,
+          totalAmount: 1993,
+          platformFee: 225,
+          baseTotal: 1498,
+          paymentStatus: 'pending',
+          sessions: [],
+        }),
+      },
+      customer: {
+        findUnique: jest.fn().mockResolvedValue({ name: 'Egg UHF', phone: '+918435892398', city: 'Gun' }),
+      },
+      customerSession: {
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    const companionClient = {
+      getMasterDataBundle: jest.fn().mockResolvedValue({
+        cities: [{ id: 'city-mum', cityCode: 'MUM', name: { en: 'Mumbai' }, active: true }],
+        venues: [],
+        areas: [],
+      }),
+      getCompanionById: jest.fn().mockResolvedValue({ id: 'companion-1', city: 'Mumbai' }),
+      syncBookingToAdmin: jest.fn().mockResolvedValue({ success: true }),
+    };
+
+    const service = new BookingService(prisma as any, companionClient as any);
+    jest.spyOn(service as any, 'buildBookingResponse').mockReturnValue({ id: 'booking-legacy' });
+
+    await service.handleInternalStatusUpdate('booking-legacy', { status: 'completed' } as any);
+
+    expect(companionClient.syncBookingToAdmin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingId: 'booking-legacy',
+        cityId: 'city-mum',
+        cityName: 'Mumbai',
+      }),
+    );
+  });
+});

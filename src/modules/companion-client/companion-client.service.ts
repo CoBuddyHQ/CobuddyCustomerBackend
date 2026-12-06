@@ -441,8 +441,9 @@ export class CompanionClientService {
         signal: AbortSignal.timeout(5000),
       });
       if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
         this.logger.warn(
-          `[CompanionClient] [${correlationId}] Failed to sync booking to admin: ${res.status}`,
+          `[CompanionClient] [${correlationId}] Failed to sync booking to admin: ${res.status}${errBody ? ` - ${errBody}` : ''}`,
         );
       }
       return await res.json().catch(() => ({}));

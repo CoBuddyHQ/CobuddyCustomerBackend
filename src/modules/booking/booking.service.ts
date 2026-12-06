@@ -245,21 +245,51 @@ export class BookingService {
         )
       : undefined;
 
-    const cityId = options?.cityId || matchedVenue?.cityId || undefined;
-    const rawCityHint =
-      options?.cityName ||
-      String(booking.venueCity || '').trim() ||
-      String(customer?.city || '').trim();
-    const matchedCity = Array.isArray(bundle?.cities)
-      ? bundle.cities.find(
-          (c: any) =>
-            (cityId && c?.id === cityId) ||
-            (rawCityHint &&
-              (String(c?.cityCode || '').trim().toLowerCase() === rawCityHint.toLowerCase() ||
-                this.extractCityLabel(c?.name).toLowerCase() === rawCityHint.toLowerCase())),
-        )
-      : undefined;
+    const citiesList: any[] = Array.isArray(bundle?.cities) ? bundle.cities : [];
+    const findMatchedCity = (cId?: string, hint?: string) => {
+      const normalizedHint = String(hint || '').trim().toLowerCase();
+      return citiesList.find(
+        (c: any) =>
+          (cId && c?.id === cId) ||
+          (normalizedHint &&
+            (String(c?.cityCode || '').trim().toLowerCase() === normalizedHint ||
+              this.extractCityLabel(c?.name).toLowerCase() === normalizedHint)),
+      );
+    };
 
+    let cityId = options?.cityId || matchedVenue?.cityId || undefined;
+    const explicitCityHint = String(options?.cityName || booking.venueCity || '').trim();
+    const customerCityHint = String(customer?.city || '').trim();
+
+    let matchedCity = findMatchedCity(cityId, explicitCityHint);
+    if (!matchedCity && customerCityHint) {
+      matchedCity = findMatchedCity(undefined, customerCityHint);
+    }
+
+    if (!matchedCity && !cityId && Array.isArray(bundle?.areas)) {
+      const areaHints = [booking.venueArea, booking.venueAddress, booking.venueName]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean);
+      const matchedArea = bundle.areas.find((a: any) => {
+        const areaName = this.extractCityLabel(a?.name).toLowerCase();
+        return areaName && areaHints.some((h) => h === areaName || h.includes(areaName));
+      });
+      if (matchedArea?.cityId) {
+        cityId = matchedArea.cityId;
+        matchedCity = findMatchedCity(cityId);
+      }
+    }
+
+    let companionCityHint = '';
+    if (!matchedCity && !cityId && booking.companionId && this.companionClient?.getCompanionById) {
+      const comp = await this.companionClient.getCompanionById(booking.companionId).catch(() => null);
+      companionCityHint = String(comp?.city || comp?.serviceAreas?.[0]?.city || '').trim();
+      if (companionCityHint) {
+        matchedCity = findMatchedCity(undefined, companionCityHint);
+      }
+    }
+
+    const rawCityHint = explicitCityHint || companionCityHint || customerCityHint;
     const resolvedCityName =
       this.extractCityLabel(matchedCity?.name) || rawCityHint || undefined;
     const durationMins = Math.max(1, Math.round((Number(booking.durationHours) || 1) * 60));
