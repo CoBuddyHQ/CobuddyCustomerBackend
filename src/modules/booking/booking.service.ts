@@ -354,6 +354,11 @@ export class BookingService {
       dto.time,
       dto.timeZone,
     );
+    if (startDate.getTime() <= Date.now()) {
+      throw new BadRequestException(
+        'Selected booking time is in the past. Please choose a future time slot.',
+      );
+    }
 
     const timeStr = dto.time;
     const activityTitle = dto.activityName;

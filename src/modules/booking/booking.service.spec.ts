@@ -170,6 +170,33 @@ describe('BookingService authoritative pricing', () => {
     expect(prisma.customerBooking.findFirst).not.toHaveBeenCalled();
   });
 
+  it('rejects booking requests whose scheduled start time is in the past', async () => {
+    const companionClient = {
+      getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 1200 }),
+    };
+    const prisma = {
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: { findFirst: jest.fn(), create: jest.fn() },
+    };
+    const service = new BookingService(prisma as any, companionClient as any);
+
+    await expect(
+      service.createBooking('customer-1', {
+        companionId: 'companion-1',
+        activityId: 'INT-1',
+        activityName: 'Coffee Meetup',
+        venueName: 'Customer selected venue',
+        date: '2026-10-20T00:00:00.000Z',
+        time: '10:00 AM',
+        timeZone: 'UTC',
+        scheduledStart: '2026-10-20T10:00:00.000Z',
+        safetyAcknowledged: true,
+        durationHours: 1,
+      } as any),
+    ).rejects.toThrow('Selected booking time is in the past');
+    expect(prisma.customerBooking.create).not.toHaveBeenCalled();
+  });
+
   it('rejects unsupported activity IDs instead of applying the default multiplier', async () => {
     const companionClient = { getCompanionById: jest.fn() };
     const service = new BookingService({} as any, companionClient as any);
