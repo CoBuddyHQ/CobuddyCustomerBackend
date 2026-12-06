@@ -24,5 +24,24 @@ export class InternalSupportController {
       data: created,
     };
   }
+
+  @Post(':id/status')
+  @ApiOperation({ summary: 'Internal S2S endpoint for Admin to sync ticket status updates' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true, description: 'Internal S2S secret' })
+  @HttpCode(HttpStatus.OK)
+  async updateStatus(
+    @Param('id') ticketId: string,
+    @Body() body: { status: string; resolutionNote?: string },
+  ) {
+    const updated = await this.supportService.updateTicketStatusFromAdmin(
+      ticketId,
+      body.status,
+      body.resolutionNote,
+    );
+    return {
+      success: true,
+      data: updated,
+    };
+  }
 }
 

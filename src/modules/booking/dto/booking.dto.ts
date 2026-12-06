@@ -8,10 +8,17 @@ import {
   Max,
   IsBoolean,
   IsIn,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class VenueDto {
+  @ApiPropertyOptional({ example: 'venue-uuid-here' })
+  @IsString()
+  @IsOptional()
+  venueId?: string;
+
   @ApiProperty({ example: 'Blue Tokai Coffee' })
   @IsString()
   @IsNotEmpty()
@@ -26,6 +33,11 @@ export class VenueDto {
   @IsString()
   @IsOptional()
   city?: string;
+
+  @ApiPropertyOptional({ example: 'city-uuid-here' })
+  @IsString()
+  @IsOptional()
+  cityId?: string;
 
   @ApiPropertyOptional({ example: 'cafe' })
   @IsString()
@@ -76,6 +88,8 @@ export class CreateBookingDto {
 
   @ApiPropertyOptional()
   @IsOptional()
+  @ValidateNested()
+  @Type(() => VenueDto)
   venue?: VenueDto;
 
   @ApiProperty({ example: 'Blue Tokai Coffee, CP' })

@@ -149,7 +149,7 @@ export class InternalChatController {
     });
   }
 
-  @Post('admin/messages/:id/decide')
+  @Post(['admin/messages/:id/decide', 'admin/messages/:id/flag-decision'])
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Internal S2S decide flagged message' })
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })

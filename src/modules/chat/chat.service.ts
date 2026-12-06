@@ -321,21 +321,22 @@ export class ChatService {
       throw new ForbiddenException('You do not have access to this conversation.');
     }
 
+    const resolvedConvId = conv.id;
     const skip = (Math.max(1, page) - 1) * limit;
     const [messages, total] = await Promise.all([
       this.prisma.customerMessage.findMany({
-        where: { conversationId },
+        where: { conversationId: resolvedConvId },
         orderBy: { createdAt: 'asc' },
         skip,
         take: limit,
       }),
-      this.prisma.customerMessage.count({ where: { conversationId } }),
+      this.prisma.customerMessage.count({ where: { conversationId: resolvedConvId } }),
     ]);
 
     // Update read cursor
     if (participant.role === 'customer') {
       await this.prisma.customerConversation.update({
-        where: { id: conversationId },
+        where: { id: resolvedConvId },
         data: {
           customerUnreadCount: 0,
           unreadCount: 0,
@@ -344,7 +345,7 @@ export class ChatService {
       });
     } else if (participant.role === 'companion') {
       await this.prisma.customerConversation.update({
-        where: { id: conversationId },
+        where: { id: resolvedConvId },
         data: {
           companionUnreadCount: 0,
           companionLastReadAt: new Date(),
@@ -443,11 +444,13 @@ export class ChatService {
       }
     }
 
+    const resolvedConvId = conv.id;
+
     // clientMessageId Idempotency: Return existing message if client retries
     if (payload.clientMessageId) {
       const existing = await this.prisma.customerMessage.findFirst({
         where: {
-          conversationId,
+          conversationId: resolvedConvId,
           clientMessageId: payload.clientMessageId,
         },
       });
@@ -468,7 +471,7 @@ export class ChatService {
     const [message] = await this.prisma.$transaction([
       this.prisma.customerMessage.create({
         data: {
-          conversationId,
+          conversationId: resolvedConvId,
           clientMessageId: payload.clientMessageId || null,
           senderType: sender.role,
           senderId: sender.id,
@@ -479,7 +482,7 @@ export class ChatService {
         },
       }),
       this.prisma.customerConversation.update({
-        where: { id: conversationId },
+        where: { id: resolvedConvId },
         data: {
           lastMessage: text || '[Attachment]',
           lastMessageAt: new Date(),
@@ -491,7 +494,7 @@ export class ChatService {
     ]);
 
     // 1. Broadcast to Customer Chat Room
-    this.chatGateway.broadcastNewMessage(conversationId, message);
+    this.chatGateway.broadcastNewMessage(resolvedConvId, message);
 
     // 2. Relay or sync depending on conversation type
     if (conv.isConcierge) {
@@ -629,7 +632,7 @@ export class ChatService {
   }
 
   async adminGetConversation(conversationId: string) {
-    const conv = await this.prisma.customerConversation.findUnique({
+    let conv = await this.prisma.customerConversation.findUnique({
       where: { id: conversationId },
       include: {
         messages: {
@@ -638,6 +641,23 @@ export class ChatService {
         },
       },
     });
+    if (!conv) {
+      const msg = await this.prisma.customerMessage.findUnique({
+        where: { id: conversationId },
+        select: { conversationId: true },
+      });
+      if (msg?.conversationId) {
+        conv = await this.prisma.customerConversation.findUnique({
+          where: { id: msg.conversationId },
+          include: {
+            messages: {
+              orderBy: { createdAt: 'asc' },
+              take: 200,
+            },
+          },
+        });
+      }
+    }
     if (!conv) throw new NotFoundException('Conversation not found');
     return {
       conversation: this.formatConversation(conv, 'staff'),
@@ -673,10 +693,12 @@ export class ChatService {
     });
     if (!message) throw new NotFoundException('Message not found');
 
+    const actionUpper = String(decision.action || '').toUpperCase();
+    const shouldDismiss = actionUpper === 'DISMISS' || actionUpper === 'TAKE_NO_ACTION';
     const updated = await this.prisma.customerMessage.update({
       where: { id: messageId },
       data: {
-        isFlagged: decision.action === 'dismiss' ? false : true,
+        isFlagged: shouldDismiss ? false : true,
         flagReason: `Decision by ${staffId}: ${decision.action} — ${decision.note || ''}`,
       },
     });
@@ -744,6 +766,8 @@ export class ChatService {
     let ticket = await this.prisma.customerSupportTicket.findFirst({
       where: {
         customerId: sender.id,
+        category: { in: ['CONCIERGE', 'BILLING', 'SAFETY', 'BOOKING'] },
+        subject: { in: ['CoBuddy Concierge Support', 'Refund Status Inquiry', 'Safety Issue Report', 'Booking Cancellation Request'] },
         status: { in: ['open', 'in_progress'] },
       },
       orderBy: { createdAt: 'desc' },

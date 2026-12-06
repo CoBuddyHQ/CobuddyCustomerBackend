@@ -48,4 +48,9 @@ export class CreateReviewDto {
   @IsNumber()
   @IsOptional()
   behavior?: number;
+
+  @ApiPropertyOptional()
+  @IsString()
+  @IsOptional()
+  privateFeedback?: string;
 }

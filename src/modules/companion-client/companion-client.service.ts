@@ -636,6 +636,64 @@ export class CompanionClientService {
     }
   }
 
+  // ── POST /api/v1/internal/companion/requests/:bookingId/cancel ───────────
+  async cancelBookingRequest(bookingId: string, reason?: string) {
+    const correlationId = crypto.randomUUID();
+    const endpoint = `${this.companionApiUrl}/api/v1/internal/companion/requests/${encodeURIComponent(bookingId)}/cancel`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify({ reason }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Companion booking cancel sync returned ${res.status}`,
+        );
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      this.logger.warn(
+        `[CompanionClient] [${correlationId}] Companion booking cancel sync error: ${err.message}`,
+      );
+      return false;
+    }
+  }
+
+  // ── POST /api/internal/disputes/sync (Admin Backend) ─────────────────────
+  async syncDisputeToAdmin(payload: {
+    bookingId: string;
+    raisedBy: 'CUSTOMER' | 'COMPANION';
+    reason?: string;
+    description: string;
+    evidenceUrls?: string[];
+  }) {
+    const correlationId = crypto.randomUUID();
+    const endpoint = `${this.adminApiUrl}/api/internal/disputes/sync`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Dispute sync to Admin returned ${res.status}`,
+        );
+        return false;
+      }
+      return true;
+    } catch (err: any) {
+      this.logger.warn(
+        `[CompanionClient] [${correlationId}] Dispute sync to Admin error: ${err.message}`,
+      );
+      return false;
+    }
+  }
+
   // ── POST /api/v1/internal/companion/requests/:bookingId/payment-status ──
   async syncBookingPaymentStatus(
     bookingId: string,

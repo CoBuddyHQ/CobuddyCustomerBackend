@@ -102,6 +102,164 @@ export class BookingService {
     };
   }
 
+  private extractCityLabel(value: unknown): string {
+    if (typeof value === 'string') return value.trim();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+    const record = value as Record<string, unknown>;
+    const preferred = record.en ?? Object.values(record).find((item) => typeof item === 'string');
+    return typeof preferred === 'string' ? preferred.trim() : '';
+  }
+
+  private async resolveVenueAndCity(
+    venue: CreateBookingDto['venue'],
+    venueName: string,
+    customerId: string,
+    companionId?: string,
+  ) {
+    const [customer, bundle] = await Promise.all([
+      this.prisma?.customer
+        ?.findUnique?.({
+          where: { id: customerId },
+          select: { name: true, phone: true, city: true },
+        })
+        ?.catch?.(() => null) ?? Promise.resolve(null),
+      this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null) ??
+        Promise.resolve(null),
+    ]);
+
+    const normalizedVenueName = (venue?.name || venueName || '').trim().toLowerCase();
+    const matchedVenue = Array.isArray(bundle?.venues)
+      ? bundle.venues.find(
+          (v: any) =>
+            (venue?.venueId && v?.id === venue.venueId) ||
+            (normalizedVenueName && String(v?.name || '').trim().toLowerCase() === normalizedVenueName),
+        )
+      : undefined;
+
+    const resolvedCityId = venue?.cityId || matchedVenue?.cityId || undefined;
+    const matchedCity = Array.isArray(bundle?.cities)
+      ? bundle.cities.find(
+          (c: any) =>
+            (resolvedCityId && c?.id === resolvedCityId) ||
+            (venue?.city &&
+              (String(c?.cityCode || '').trim().toLowerCase() === venue.city.trim().toLowerCase() ||
+                this.extractCityLabel(c?.name).toLowerCase() === venue.city.trim().toLowerCase())),
+        )
+      : undefined;
+
+    const matchedArea = Array.isArray(bundle?.areas) && matchedVenue?.areaId
+      ? bundle.areas.find((a: any) => a?.id === matchedVenue.areaId)
+      : undefined;
+
+    let cityName =
+      this.extractCityLabel(matchedCity?.name) ||
+      venue?.city?.trim() ||
+      customer?.city?.trim() ||
+      '';
+
+    if (!cityName && companionId && this.companionClient?.getCompanionById) {
+      const comp = await this.companionClient.getCompanionById(companionId).catch(() => null);
+      cityName = String(comp?.city || comp?.serviceAreas?.[0]?.city || '').trim();
+    }
+
+    return {
+      venueId: venue?.venueId || matchedVenue?.id || undefined,
+      area: venue?.area?.trim() || this.extractCityLabel(matchedArea?.name) || '',
+      city: cityName,
+      cityId: resolvedCityId || matchedCity?.id || undefined,
+      isApproved: Boolean(matchedVenue),
+      customer,
+    };
+  }
+
+  private async buildAdminBookingSyncPayload(
+    booking: any,
+    status: string,
+    options?: {
+      cancelReason?: string;
+      startDate?: Date;
+      endDate?: Date;
+      cityId?: string;
+      cityName?: string;
+      customer?: { name?: string | null; phone?: string | null; city?: string | null } | null;
+    },
+  ) {
+    const [customer, bundle] = await Promise.all([
+      options?.customer !== undefined
+        ? Promise.resolve(options.customer)
+        : (this.prisma?.customer
+            ?.findUnique?.({
+              where: { id: booking.customerId },
+              select: { name: true, phone: true, city: true },
+            })
+            ?.catch?.(() => null) ?? Promise.resolve(null)),
+      this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null) ??
+        Promise.resolve(null),
+    ]);
+
+    const normalizedVenueName = String(booking.venueName || '').trim().toLowerCase();
+    const matchedVenue = Array.isArray(bundle?.venues)
+      ? bundle.venues.find(
+          (v: any) =>
+            (booking.venueId && v?.id === booking.venueId) ||
+            (normalizedVenueName && String(v?.name || '').trim().toLowerCase() === normalizedVenueName),
+        )
+      : undefined;
+
+    const cityId = options?.cityId || matchedVenue?.cityId || undefined;
+    const rawCityHint =
+      options?.cityName ||
+      String(booking.venueCity || '').trim() ||
+      String(customer?.city || '').trim();
+    const matchedCity = Array.isArray(bundle?.cities)
+      ? bundle.cities.find(
+          (c: any) =>
+            (cityId && c?.id === cityId) ||
+            (rawCityHint &&
+              (String(c?.cityCode || '').trim().toLowerCase() === rawCityHint.toLowerCase() ||
+                this.extractCityLabel(c?.name).toLowerCase() === rawCityHint.toLowerCase())),
+        )
+      : undefined;
+
+    const resolvedCityName =
+      this.extractCityLabel(matchedCity?.name) || rawCityHint || undefined;
+    const durationMins = Math.max(1, Math.round((Number(booking.durationHours) || 1) * 60));
+    const startDate =
+      options?.startDate ||
+      (booking.date ? new Date(booking.date) : new Date());
+    const endDate =
+      options?.endDate ||
+      new Date(startDate.getTime() + durationMins * 60 * 1000);
+
+    return {
+      bookingId: booking.id,
+      ...(booking.bookingRef ? { bookingRef: booking.bookingRef } : {}),
+      ...(booking.customerId ? { customerId: booking.customerId } : {}),
+      ...(customer?.name ? { customerName: customer.name } : {}),
+      ...(customer?.phone ? { customerPhone: customer.phone } : {}),
+      ...(booking.companionId ? { companionId: booking.companionId } : {}),
+      ...(booking.companionName ? { companionName: booking.companionName } : {}),
+      ...(cityId || matchedCity?.id ? { cityId: cityId || matchedCity?.id } : {}),
+      ...(resolvedCityName ? { cityName: resolvedCityName } : {}),
+      ...(booking.activityName ? { activityName: booking.activityName } : {}),
+      ...(booking.venueName ? { venueName: booking.venueName } : {}),
+      ...(booking.venueAddress ? { venueAddress: booking.venueAddress } : {}),
+      ...(booking.venueArea ? { venueArea: booking.venueArea } : {}),
+      ...(resolvedCityName || booking.venueCity
+        ? { venueCity: resolvedCityName || booking.venueCity }
+        : {}),
+      startTime: startDate.toISOString(),
+      endTime: endDate.toISOString(),
+      durationMins,
+      status,
+      ...(booking.totalAmount !== undefined ? { bookingAmount: booking.totalAmount } : {}),
+      ...(booking.platformFee !== undefined ? { platformFeeAmount: booking.platformFee } : {}),
+      ...(booking.baseTotal !== undefined ? { companionNetAmount: booking.baseTotal } : {}),
+      ...(booking.paymentStatus ? { paymentStatus: booking.paymentStatus } : { paymentStatus: 'unpaid' }),
+      ...(options?.cancelReason ? { cancelReason: options.cancelReason } : {}),
+    };
+  }
+
   // ── CREATE BOOKING REQUEST ────────────────────────────────────────────────
   async createBooking(customerId: string, dto: CreateBookingDto) {
     if (dto.safetyAcknowledged !== true) {
@@ -132,13 +290,19 @@ export class BookingService {
     } = pricing;
 
     const vName = dto.venue?.name || dto.venueName;
-    const vArea = dto.venue?.area || '';
-    const vCity = dto.venue?.city || '';
+    const venueMeta = await this.resolveVenueAndCity(
+      dto.venue,
+      vName,
+      customerId,
+      dto.companionId,
+    );
+    const vArea = venueMeta.area;
+    const vCity = venueMeta.city;
     const vType = dto.venue?.venueType || 'UNVERIFIED';
     const vMeeting = dto.venue?.meetingPoint || '';
     const vLandmark = dto.venue?.landmark || '';
-    const vApproved = false;
-    const vId = undefined;
+    const vApproved = venueMeta.isApproved;
+    const vId = venueMeta.venueId;
     const startDate = new Date(dto.scheduledStart);
     if (!Number.isFinite(startDate.getTime())) {
       throw new BadRequestException(
@@ -261,35 +425,14 @@ export class BookingService {
       const client = this.companionClient;
       const calcDurationMs = (booking.durationHours || 1) * 60 * 60 * 1000;
       const calcEndDate = new Date(startDate.getTime() + calcDurationMs);
-      this.prisma.customer
-        .findUnique({
-          where: { id: customerId },
-          select: { name: true, phone: true },
-        })
-        .then((customer) => {
-          client.syncBookingToAdmin({
-            bookingId: booking.id,
-            bookingRef: booking.bookingRef,
-            customerId,
-            customerName: customer?.name || undefined,
-            customerPhone: customer?.phone,
-            companionId: booking.companionId,
-            companionName: booking.companionName,
-            activityName: booking.activityName,
-            venueName: booking.venueName,
-            venueAddress: booking.venueAddress,
-            venueArea: booking.venueArea,
-            venueCity: booking.venueCity,
-            startTime: startDate.toISOString(),
-            endTime: calcEndDate.toISOString(),
-            durationMins: Math.round((booking.durationHours || 1) * 60),
-            status: 'pending',
-            bookingAmount: booking.totalAmount,
-            platformFeeAmount: booking.platformFee,
-            companionNetAmount: booking.baseTotal,
-            paymentStatus: booking.paymentStatus,
-          }).catch(() => {});
-        })
+      this.buildAdminBookingSyncPayload(booking, 'pending', {
+        startDate,
+        endDate: calcEndDate,
+        cityId: venueMeta.cityId,
+        cityName: vCity || undefined,
+        customer: venueMeta.customer,
+      })
+        .then((syncPayload) => client.syncBookingToAdmin(syncPayload))
         .catch(() => {});
     }
 
@@ -419,15 +562,16 @@ export class BookingService {
       },
     });
 
-    // S2S Sync cancellation to Admin Backend
+    // S2S Sync cancellation to Admin & Companion Backends
     if (this.companionClient) {
-      this.companionClient
-        .syncBookingToAdmin({
-          bookingId,
-          status: 'cancelled',
-          cancelReason: dto.reason,
-        })
+      this.buildAdminBookingSyncPayload(updated, 'cancelled', {
+        cancelReason: dto.reason,
+      })
+        .then((syncPayload) => this.companionClient?.syncBookingToAdmin(syncPayload))
         .catch(() => {});
+      this.companionClient
+        .cancelBookingRequest?.(bookingId, dto.reason)
+        ?.catch(() => {});
     }
 
     // Process wallet refund ONLY if booking was actually paid
@@ -632,6 +776,15 @@ export class BookingService {
       data: { status: 'disputed' },
     });
 
+    this.companionClient
+      ?.syncDisputeToAdmin?.({
+        bookingId,
+        raisedBy: 'CUSTOMER',
+        reason: dto.reason,
+        description: dto.description || dto.reason || 'Booking dispute filed by customer',
+      })
+      ?.catch(() => {});
+
     return {
       message:
         'Dispute filed successfully. Our team will review within 24-48 hours.',
@@ -823,7 +976,10 @@ export class BookingService {
           },
         });
       }
-      await this.companionClient?.syncBookingToAdmin({ bookingId, status });
+      if (this.companionClient) {
+        const syncPayload = await this.buildAdminBookingSyncPayload(booking, status);
+        await this.companionClient.syncBookingToAdmin(syncPayload);
+      }
       return { success: true, duplicate: true, booking: this.buildBookingResponse(booking) };
     }
     if (['completed', 'cancelled', 'declined'].includes(booking.status) ||
@@ -1086,23 +1242,22 @@ export class BookingService {
       this.logger.log(`[S2S] Booking ${bookingId} transitioned to cancelled`);
     }
 
-    // S2S Sync to Admin Backend on every status change
-    if (this.companionClient) {
-      await this.companionClient
-        .syncBookingToAdmin({
-          bookingId,
-          status,
-          cancelReason: dto.reason,
-        })
-        .catch((err) => {
-          this.logger.warn(`Failed S2S admin booking sync: ${err.message}`);
-        });
-    }
-
     const updated = await this.prisma.customerBooking.findUnique({
       where: { id: bookingId },
       include: { sessions: true },
     });
+
+    // S2S Sync to Admin Backend on every status change
+    if (this.companionClient) {
+      const syncPayload = await this.buildAdminBookingSyncPayload(updated || booking, status, {
+        cancelReason: dto.reason,
+      });
+      await this.companionClient
+        .syncBookingToAdmin(syncPayload)
+        .catch((err) => {
+          this.logger.warn(`Failed S2S admin booking sync: ${err.message}`);
+        });
+    }
 
     return {
       success: true,

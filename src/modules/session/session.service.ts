@@ -185,6 +185,15 @@ export class SessionService {
       return updatedSession;
     });
 
+    if (this.companionClient?.syncBookingToAdmin && session.bookingId) {
+      this.companionClient
+        .syncBookingToAdmin({
+          bookingId: session.bookingId,
+          status: 'completed',
+        })
+        .catch(() => {});
+    }
+
     return this.toSessionResponse(updated);
   }
 

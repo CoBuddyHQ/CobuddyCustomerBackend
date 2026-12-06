@@ -410,32 +410,61 @@ export class DiscoveryService {
     };
   }
 
+  private extractLabel(value: unknown): string {
+    if (typeof value === 'string') return value.trim();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+    const record = value as Record<string, unknown>;
+    const preferred = record.en ?? Object.values(record).find((item) => typeof item === 'string');
+    return typeof preferred === 'string' ? preferred.trim() : '';
+  }
+
   async getVenues(cityId?: string, placeType?: string) {
     const bundle = await this.companionClient.getMasterDataBundle().catch(() => null);
-    let venues: any[] = (bundle?.venues && bundle.venues.length > 0) ? bundle.venues : [
+    const cityNameById = new Map<string, string>();
+    for (const c of bundle?.cities || []) {
+      const label = this.extractLabel(c?.name);
+      if (c?.id && label) cityNameById.set(c.id, label);
+    }
+    const areaNameById = new Map<string, string>();
+    for (const a of bundle?.areas || []) {
+      const label = this.extractLabel(a?.name);
+      if (a?.id && label) areaNameById.set(a.id, label);
+    }
+
+    let venues: any[] = (bundle?.venues && bundle.venues.length > 0)
+      ? bundle.venues.map((v: any) => ({
+          ...v,
+          ...(v.cityId && cityNameById.has(v.cityId) ? { city: cityNameById.get(v.cityId) } : {}),
+          ...(v.areaId && areaNameById.has(v.areaId) ? { area: areaNameById.get(v.areaId) } : {}),
+        }))
+      : [
       {
         id: 'venue-ngma-blr',
         name: 'National Gallery of Modern Art (NGMA)',
         address: '49, Manikyavelu Mansion, Palace Rd, Vasanth Nagar, Bengaluru',
         placeType: 'GALLERY',
+        city: 'Bengaluru',
       },
       {
         id: 'venue-thirdwave-koramangala',
         name: 'Third Wave Coffee - Koramangala',
         address: '80 Feet Rd, 4th Block, Koramangala, Bengaluru',
         placeType: 'CAFE',
+        city: 'Bengaluru',
       },
       {
         id: 'venue-starbucks-indiranagar',
         name: 'Starbucks Reserve - Indiranagar',
         address: '100 Feet Rd, HAL 2nd Stage, Indiranagar, Bengaluru',
         placeType: 'CAFE',
+        city: 'Bengaluru',
       },
       {
         id: 'venue-forum-mall',
         name: 'The Forum Mall - Koramangala',
         address: 'Hosur Rd, Chikku Lakshmaiah Layout, Koramangala, Bengaluru',
         placeType: 'MALL',
+        city: 'Bengaluru',
       },
     ];
 

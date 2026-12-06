@@ -171,6 +171,40 @@ export class SupportService {
     return message;
   }
 
+  async updateTicketStatusFromAdmin(ticketId: string, adminStatus: string, resolutionNote?: string) {
+    const ticket = await this.prisma.customerSupportTicket.findFirst({
+      where: { OR: [{ id: ticketId }, { ticketRef: ticketId }] },
+    });
+    if (!ticket) {
+      return { updated: false, ticketId };
+    }
+
+    const s = String(adminStatus || '').toUpperCase();
+    const mappedStatus =
+      s === 'RESOLVED'
+        ? 'resolved'
+        : s === 'CLOSED'
+          ? 'closed'
+          : s === 'IN_PROGRESS' || s === 'PENDING_USER' || s === 'ESCALATED'
+            ? 'in_progress'
+            : 'open';
+
+    const updated = await this.prisma.customerSupportTicket.update({
+      where: { id: ticket.id },
+      data: { status: mappedStatus, updatedAt: new Date() },
+    });
+
+    if (resolutionNote && resolutionNote.trim()) {
+      await this.addInboundMessage(
+        ticket.id,
+        `Ticket marked ${mappedStatus.toUpperCase()}: ${resolutionNote.trim()}`,
+        'CoBuddy Support',
+      ).catch(() => {});
+    }
+
+    return updated;
+  }
+
   getCategories() {
     return [
       { id: '1', title: 'Bookings & Meetups', icon: 'calendar-check-outline' },

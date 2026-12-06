@@ -31,6 +31,15 @@ export class SafetyService {
     const secret = process.env.INTERNAL_SERVICE_SECRET;
     let adminDispatched = false;
 
+    let resolvedBookingId = sessionId;
+    if (sessionId) {
+      const ses = await this.prisma.customerSession.findUnique({
+        where: { id: sessionId },
+        select: { bookingId: true },
+      }).catch(() => null);
+      if (ses?.bookingId) resolvedBookingId = ses.bookingId;
+    }
+
     if (adminUrl && secret) {
       const abortController = new AbortController();
       const timeout = setTimeout(() => abortController.abort(), 5000);
@@ -47,7 +56,7 @@ export class SafetyService {
             alertRef: `SOS-CUST-${sos.id.slice(0, 8).toUpperCase()}`,
             userId: customerId,
             userType: 'CUSTOMER',
-            bookingId: sessionId ?? undefined,
+            bookingId: resolvedBookingId ?? undefined,
             lat,
             lng,
             status: 'active',
@@ -84,10 +93,33 @@ export class SafetyService {
     });
     if (!sos) throw new NotFoundException('SOS event not found');
 
-    return this.prisma.customerSOS.update({
+    const updated = await this.prisma.customerSOS.update({
       where: { id: sosId },
       data: { status: 'resolved', resolvedAt: new Date() },
     });
+
+    const adminUrl = process.env.ADMIN_API_URL;
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (adminUrl && secret) {
+      fetch(`${adminUrl.replace(/\/+$/, '')}/api/internal/sos/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': secret,
+        },
+        body: JSON.stringify({
+          id: sos.id,
+          alertRef: `SOS-CUST-${sos.id.slice(0, 8).toUpperCase()}`,
+          userId: customerId,
+          userType: 'CUSTOMER',
+          status: 'RESOLVED_FALSE_ALARM',
+          note: 'Marked safe by customer',
+        }),
+        signal: AbortSignal.timeout(4000),
+      }).catch(() => {});
+    }
+
+    return updated;
   }
 
   async getSOSHistory(customerId: string) {
@@ -148,10 +180,19 @@ export class SafetyService {
       evidenceUrls?: string[];
     },
   ) {
+    let resolvedCompanionId = data.companionId;
+    if (!resolvedCompanionId && data.bookingId) {
+      const b = await this.prisma.customerBooking.findUnique({
+        where: { id: data.bookingId },
+        select: { companionId: true },
+      }).catch(() => null);
+      if (b?.companionId) resolvedCompanionId = b.companionId;
+    }
+
     const report = await this.prisma.customerIncident.create({
       data: {
         customerId,
-        companionId: data.companionId,
+        companionId: resolvedCompanionId,
         bookingId: data.bookingId,
         incidentType: data.incidentType || 'other',
         description: data.description,
@@ -162,7 +203,7 @@ export class SafetyService {
 
     // Synchronize the persisted report to Admin only when both server-side
     // settings are present. Never send a built-in key or expose response bodies.
-    if (!data.companionId) {
+    if (!resolvedCompanionId) {
       this.logger.warn('Admin S2S report sync skipped because the report has no reported-user ID.');
       return report;
     }
@@ -186,7 +227,7 @@ export class SafetyService {
         body: JSON.stringify({
           reporterId: customerId,
           reporterType: 'CUSTOMER',
-          reportedUserId: data.companionId,
+          reportedUserId: resolvedCompanionId,
           reportedUserType: 'COMPANION',
           categoryCode: (data.incidentType || 'general').toUpperCase(),
           description: data.description,
