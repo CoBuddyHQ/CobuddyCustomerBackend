@@ -579,6 +579,28 @@ export class CompanionClientService {
     }
   }
 
+  // ── POST /api/v1/internal/sessions/:bookingId/tip (Companion Backend) ───────
+  async creditTip(bookingId: string, amount: number) {
+    const correlationId = crypto.randomUUID();
+    const endpoint = `${this.companionApiUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/tip`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify({ amount }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        this.logger.warn(`[CompanionClient] [${correlationId}] Tip S2S sync returned ${res.status}`);
+        return null;
+      }
+      return await res.json().catch(() => ({}));
+    } catch (e: any) {
+      this.logger.warn(`[CompanionClient] [${correlationId}] Tip S2S sync error: ${e.message}`);
+      return null;
+    }
+  }
+
   // ── POST /api/internal/tickets/sync (Admin Backend) ─────────────────────────
   async syncTicketToAdmin(payload: {
     ticketId: string;

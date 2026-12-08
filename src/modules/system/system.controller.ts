@@ -197,6 +197,28 @@ export class SystemController {
       return fallback;
     };
 
+    const allowSimulated =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+    const hasRazorpay = Boolean(
+      process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET,
+    );
+    const paymentsEnabled = allowSimulated || hasRazorpay;
+    const features = {
+      simulatedPayments: allowSimulated,
+      checkoutEnabled: paymentsEnabled,
+      walletTopupEnabled: paymentsEnabled,
+      withdrawalsEnabled: allowSimulated,
+      refundsEnabled: paymentsEnabled,
+      tipsEnabled: paymentsEnabled,
+      sessionExtensionEnabled: paymentsEnabled,
+      paymentMethodsEnabled: paymentsEnabled,
+    };
+    const adminValues = {
+      ...SystemController.buildLiveAdminValues(bundle),
+      features,
+    };
+
     return {
       minAppVersion: appCfg.minVersionAndroid || '1.0.0',
       currentAppVersion: appCfg.minVersionAndroid || '1.0.0',
@@ -220,7 +242,8 @@ export class SystemController {
         communityGuidelines: 'https://cobuddy.club/guidelines',
       },
       publishedPolicies: policies,
-      adminValues: SystemController.buildLiveAdminValues(bundle),
+      features,
+      adminValues,
     };
   }
 

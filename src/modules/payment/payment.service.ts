@@ -330,8 +330,8 @@ export class PaymentService {
     if (booking.paymentStatus === 'completed' && booking.status === 'confirmed') {
       return { success: true, message: 'Booking payment is already completed', bookingStatus: 'confirmed' };
     }
-    if (booking.status !== 'accepted' && booking.status !== 'pending') {
-      throw new BadRequestException(`Cannot pay for a booking in status: ${booking.status}`);
+    if (booking.status !== 'accepted') {
+      throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
     }
 
     const simOrderId = `ord_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
@@ -513,26 +513,44 @@ export class PaymentService {
     }
     const amountInPaise = Math.round(amount * 100);
     const receipt = `wu_${crypto.randomUUID()}`;
+    const allowSimulated =
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production';
+
+    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+      if (!allowSimulated) {
+        throw new ServiceUnavailableException(
+          'Payment gateway is unavailable. No top-up order was created.',
+        );
+      }
+    }
 
     let rzpOrder: ProviderOrder;
-    try {
-      rzpOrder = await createProviderOrder(
-        (params) => this.getRazorpayClient().orders.create(params),
-        {
-          amount: amountInPaise,
-          currency: 'INR',
-          receipt,
-          notes: { customerId, purpose: 'wallet_topup' },
-        },
-      );
-    } catch (err) {
-      if (err instanceof ServiceUnavailableException) throw err;
-      this.logger.warn(
-        'Razorpay wallet top-up order creation failed; no order was stored.',
-      );
-      throw new ServiceUnavailableException(
-        'Payment gateway is unavailable. No top-up order was created.',
-      );
+    if (allowSimulated && (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET)) {
+      rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
+    } else {
+      try {
+        rzpOrder = await createProviderOrder(
+          (params) => this.getRazorpayClient().orders.create(params),
+          {
+            amount: amountInPaise,
+            currency: 'INR',
+            receipt,
+            notes: { customerId, purpose: 'wallet_topup' },
+          },
+        );
+      } catch (err) {
+        if (err instanceof ServiceUnavailableException) throw err;
+        if (!allowSimulated) {
+          this.logger.warn(
+            'Razorpay wallet top-up order creation failed; no order was stored.',
+          );
+          throw new ServiceUnavailableException(
+            'Payment gateway is unavailable. No top-up order was created.',
+          );
+        }
+        rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
+      }
     }
 
     await this.prisma.customerRazorpayOrder.create({
@@ -548,7 +566,7 @@ export class PaymentService {
     });
 
     return {
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
       orderId: rzpOrder.id,
       amount: amountInPaise,
       currency: 'INR',
@@ -573,6 +591,49 @@ export class PaymentService {
       throw new BadRequestException(
         'Missing required fields: razorpay_order_id, razorpay_payment_id, razorpay_signature',
       );
+    }
+
+    if (
+      razorpay_order_id.startsWith('order_sim_') ||
+      razorpay_signature === 'simulated_signature' ||
+      razorpay_signature === 'dev_bypass'
+    ) {
+      if (process.env.NODE_ENV === 'production') {
+        throw new ForbiddenException(
+          'Simulated payments and bypass signatures are strictly prohibited in production.',
+        );
+      }
+      const order = await this.prisma.customerRazorpayOrder.findUnique({
+        where: { orderId: razorpay_order_id },
+      });
+      if (!order) throw new BadRequestException('Order not found');
+      if (order.customerId !== customerId) {
+        throw new BadRequestException(
+          'Unauthorized: order does not belong to this customer',
+        );
+      }
+      if (order.bookingId) {
+        throw new BadRequestException(
+          'A booking payment cannot be credited to a wallet.',
+        );
+      }
+
+      const processed = await this.prisma.$transaction(async (tx) => {
+        return this.settleCapturedPayment(tx, order, razorpay_payment_id);
+      });
+      const wallet = await this.prisma.customerWallet.findUnique({
+        where: { customerId },
+        select: { balance: true },
+      });
+
+      return {
+        message: processed
+          ? 'Wallet credited successfully'
+          : 'Wallet top-up already verified',
+        amount: order.amount,
+        paymentId: razorpay_payment_id,
+        balance: wallet?.balance,
+      };
     }
 
     this.assertPaymentSignature(

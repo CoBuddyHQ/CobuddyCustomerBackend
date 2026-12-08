@@ -82,7 +82,9 @@ export class DiscoveryService {
 
   async getFeaturedCompanions(customerId?: string) {
     const data = await this.fetchCompanionsFromService({ limit: 10 });
-    let list = (data.companions || []).filter((c: any) => (c.rating ?? 0) >= 4.8);
+    const allCompanions = Array.isArray(data.companions) ? data.companions : [];
+    const topRated = allCompanions.filter((c: any) => (c.rating ?? 0) >= 4.8);
+    let list = topRated.length > 0 ? topRated : allCompanions.slice(0, 6);
     if (customerId && list.length > 0) {
       const blocked = await this.prisma.customerBlock.findMany({
         where: { blockerId: customerId },

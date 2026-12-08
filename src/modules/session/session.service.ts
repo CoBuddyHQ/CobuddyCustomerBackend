@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import {
   Injectable,
   NotFoundException,
@@ -111,13 +112,88 @@ export class SessionService {
     return this.toSessionResponse(session);
   }
 
-  async extendSession(_customerId: string, _sessionId: string, extraMinutes: number) {
+  private isSimulatedPaymentsEnabled(): boolean {
+    return (
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+      process.env.NODE_ENV !== 'production'
+    );
+  }
+
+  async extendSession(customerId: string, sessionId: string, extraMinutes: number) {
     if (!Number.isInteger(extraMinutes) || extraMinutes < 15 || extraMinutes > 180) {
       throw new BadRequestException('Extension duration must be between 15 and 180 minutes.');
     }
-    throw new ServiceUnavailableException(
-      'Session extensions require Companion approval and confirmed payment processing. No duration change or payment was applied.',
-    );
+    if (!this.isSimulatedPaymentsEnabled()) {
+      throw new ServiceUnavailableException(
+        'Session extensions require Companion approval and confirmed payment processing. No duration change or payment was applied.',
+      );
+    }
+
+    const session = await this.prisma.customerSession.findFirst({
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+      },
+      include: { booking: true },
+    });
+    if (!session) throw new NotFoundException('Session not found');
+    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new BadRequestException('Only an active session can be extended.');
+    }
+
+    const currentMinutes =
+      session.totalMinutes ??
+      Math.round(Number(session.booking?.durationHours || 1) * 60);
+    const hourlyRate = Number(session.booking?.baseRate || 500);
+    const extraCharge = Math.max(0, Math.round(hourlyRate * (extraMinutes / 60)));
+    const newTotalMinutes = currentMinutes + extraMinutes;
+
+    if (session.bookingId && this.companionClient?.extendSession) {
+      await this.companionClient.extendSession(session.bookingId, extraMinutes);
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const updatedSession = await tx.customerSession.update({
+        where: { id: session.id },
+        data: {
+          extensionMinutes: { increment: extraMinutes },
+          totalMinutes: newTotalMinutes,
+        },
+        include: { booking: true },
+      });
+
+      if (session.bookingId) {
+        await tx.customerBooking.update({
+          where: { id: session.bookingId },
+          data: {
+            durationHours: Number((newTotalMinutes / 60).toFixed(2)),
+            totalAmount: { increment: extraCharge },
+          },
+        });
+      }
+
+      if (extraCharge > 0) {
+        await tx.customerTransaction.create({
+          data: {
+            customerId,
+            bookingId: session.bookingId,
+            type: 'session_payment',
+            amount: extraCharge,
+            description: `Session extension (+${extraMinutes} min)`,
+            paymentSource: 'CoBuddy Pay',
+            referenceId: `EXT_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
+            status: 'completed',
+          },
+        });
+      }
+
+      return updatedSession;
+    });
+
+    return {
+      ...this.toSessionResponse(updated),
+      extensionCharge: extraCharge,
+    };
   }
 
   async endSession(customerId: string, sessionId: string, tip?: number) {
@@ -223,13 +299,61 @@ export class SessionService {
   }
 
   async submitTip(customerId: string, sessionId: string, amount: number, paymentMethod?: string) {
-    void customerId;
-    void sessionId;
-    void amount;
-    void paymentMethod;
-    throw new ServiceUnavailableException(
-      'Tip payment is not configured. No tip or transaction was recorded.',
-    );
+    const tipAmount = Number(amount);
+    if (!Number.isFinite(tipAmount) || tipAmount <= 0 || tipAmount > 10000) {
+      throw new BadRequestException('Tip amount must be between ₹1 and ₹10,000.');
+    }
+    if (!this.isSimulatedPaymentsEnabled()) {
+      throw new ServiceUnavailableException(
+        'Tip payment is not configured. No tip or transaction was recorded.',
+      );
+    }
+
+    const session = await this.prisma.customerSession.findFirst({
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+        status: { in: ['checked_in', 'active', 'extending', 'completed'] },
+      },
+      include: { booking: true },
+    });
+    if (!session) throw new NotFoundException('Session not found for tipping');
+
+    const referenceId = `TIP_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const nextSession = await tx.customerSession.update({
+        where: { id: session.id },
+        data: { tipAmount: { increment: tipAmount } },
+        include: { booking: true },
+      });
+
+      await tx.customerTransaction.create({
+        data: {
+          customerId,
+          bookingId: session.bookingId,
+          type: 'tip',
+          amount: tipAmount,
+          description: `Gratuity tip for ${session.booking?.companionName || 'Companion'}`,
+          paymentSource: paymentMethod || 'CoBuddy Pay',
+          referenceId,
+          status: 'completed',
+        },
+      });
+
+      return nextSession;
+    });
+
+    if (session.bookingId && (this.companionClient as any)?.creditTip) {
+      await (this.companionClient as any).creditTip(session.bookingId, tipAmount).catch(() => {});
+    }
+
+    return {
+      success: true,
+      sessionId: updated.id,
+      amount: tipAmount,
+      tipAmount: updated.tipAmount ?? tipAmount,
+      referenceId,
+    };
   }
 
   async submitFeedback(customerId: string, sessionId: string, sentiment: 'up' | 'down', tags: string[]) {

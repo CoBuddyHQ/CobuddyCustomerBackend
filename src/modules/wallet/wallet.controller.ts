@@ -53,6 +53,12 @@ export class WalletController {
     return this.walletService.deletePaymentMethod(customer.id, id);
   }
 
+  @Patch('payment-methods/:id/default')
+  @ApiOperation({ summary: 'Set default verified payment method' })
+  setDefaultPaymentMethod(@CurrentCustomer() customer: any, @Param('id') id: string) {
+    return this.walletService.setDefaultPaymentMethod(customer.id, id);
+  }
+
   @Get('bank-accounts')
   @ApiOperation({ summary: 'Get saved bank accounts for payout' })
   getBankAccounts(@CurrentCustomer() customer: any) {

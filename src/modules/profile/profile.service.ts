@@ -6,6 +6,14 @@ import { UpdateProfileDto, CompleteOnboardingDto } from './dto/profile.dto';
 export class ProfileService {
   constructor(private prisma: PrismaService) {}
 
+  private async buildEnrichedProfile(customer: any) {
+    const [reviewsCount, totalSessions] = await Promise.all([
+      this.prisma.customerReview?.count?.({ where: { customerId: customer.id } }).catch(() => 0) ?? Promise.resolve(0),
+      this.prisma.customerBooking?.count?.({ where: { customerId: customer.id, status: 'completed' } }).catch(() => 0) ?? Promise.resolve(0),
+    ]);
+    return this.buildProfileResponse(customer, { reviewsCount, totalSessions });
+  }
+
   async getProfile(customerId: string) {
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
@@ -16,7 +24,7 @@ export class ProfileService {
       },
     });
     if (!customer) throw new NotFoundException('Customer not found');
-    return this.buildProfileResponse(customer);
+    return this.buildEnrichedProfile(customer);
   }
 
   async updateProfile(customerId: string, dto: UpdateProfileDto) {
@@ -34,7 +42,7 @@ export class ProfileService {
       },
       include: { kyc: true, settings: true, wallet: true },
     });
-    return this.buildProfileResponse(customer);
+    return this.buildEnrichedProfile(customer);
   }
 
   async completeOnboarding(customerId: string, dto: CompleteOnboardingDto) {
@@ -50,7 +58,7 @@ export class ProfileService {
       },
       include: { kyc: true, settings: true, wallet: true },
     });
-    return { message: 'Onboarding complete', customer: this.buildProfileResponse(customer) };
+    return { message: 'Onboarding complete', customer: await this.buildEnrichedProfile(customer) };
   }
 
   async updatePhoto(customerId: string, photoUrl: string) {
@@ -223,7 +231,32 @@ export class ProfileService {
     };
   }
 
-  private buildProfileResponse(customer: any) {
+  private buildProfileResponse(
+    customer: any,
+    stats?: { reviewsCount?: number; totalSessions?: number },
+  ) {
+    const completedSteps = [
+      Boolean(customer.name),
+      Boolean(customer.bio),
+      Boolean(customer.photoUrl),
+      Boolean(customer.city),
+      Boolean(customer.age),
+      Boolean(customer.gender),
+      customer.kycStatus === 'verified',
+    ].filter(Boolean).length;
+    const profileCompleteness = Math.round((completedSteps / 7) * 100);
+    const totalSessions = stats?.totalSessions ?? 0;
+    const reviewsCount = stats?.reviewsCount ?? 0;
+    const trustScore = Math.min(
+      100,
+      Math.round(
+        40 +
+          (customer.kycStatus === 'verified' ? 30 : 0) +
+          profileCompleteness * 0.2 +
+          Math.min(10, totalSessions * 2),
+      ),
+    );
+
     return {
       id: customer.id,
       phone: customer.phone,
@@ -241,6 +274,10 @@ export class ProfileService {
       accountStatus: customer.accountStatus,
       isOnboardingComplete: customer.isOnboardingComplete,
       referralCode: customer.referralCode,
+      trustScore,
+      reviewsCount,
+      totalSessions,
+      profileCompleteness,
       createdAt: customer.createdAt,
       wallet: customer.wallet ? {
         balance: customer.wallet.balance,

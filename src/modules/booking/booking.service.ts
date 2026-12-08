@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import {
   Injectable,
   NotFoundException,
@@ -642,20 +643,61 @@ export class BookingService {
 
     const isPaid = booking.paymentStatus === 'completed';
     const actualRefundAmount = isPaid ? refundAmount : 0;
-    if (actualRefundAmount > 0) {
+    const allowSimulatedRefunds =
+      (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+        process.env.NODE_ENV !== 'production') ||
+      process.env.ALLOW_SIMULATED_REFUNDS === 'true';
+    if (actualRefundAmount > 0 && !allowSimulatedRefunds) {
       throw new ServiceUnavailableException(
         'A payment-provider refund is required but refunds are not configured. The booking was not cancelled and no wallet credit was issued.',
       );
     }
 
-    const updated = await this.prisma.customerBooking.update({
-      where: { id: bookingId },
-      data: {
-        status: 'cancelled',
-        cancelReason: dto.reason,
-        cancelledAt: new Date(),
-      },
-    });
+    let updated: any;
+    if (actualRefundAmount > 0) {
+      updated = await this.prisma.$transaction(async (tx) => {
+        const nextBooking = await tx.customerBooking.update({
+          where: { id: bookingId },
+          data: {
+            status: 'cancelled',
+            paymentStatus: 'refunded',
+            cancelReason: dto.reason,
+            cancelledAt: new Date(),
+          },
+        });
+        await tx.customerSession?.updateMany?.({
+          where: { bookingId },
+          data: { status: 'cancelled' },
+        });
+        await tx.customerWallet.upsert({
+          where: { customerId },
+          update: { balance: { increment: actualRefundAmount } },
+          create: { customerId, balance: actualRefundAmount, currency: 'INR' },
+        });
+        await tx.customerTransaction.create({
+          data: {
+            customerId,
+            bookingId,
+            type: 'refund',
+            amount: actualRefundAmount,
+            description: `Refund for cancelled booking with ${booking.companionName || 'Companion'} (${refundPercent}% policy)`,
+            paymentSource: 'CoBuddy Wallet',
+            referenceId: `REF_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
+            status: 'completed',
+          },
+        });
+        return nextBooking;
+      });
+    } else {
+      updated = await this.prisma.customerBooking.update({
+        where: { id: bookingId },
+        data: {
+          status: 'cancelled',
+          cancelReason: dto.reason,
+          cancelledAt: new Date(),
+        },
+      });
+    }
 
     // S2S Sync cancellation to Admin & Companion Backends
     if (this.companionClient) {
@@ -667,6 +709,11 @@ export class BookingService {
       this.companionClient
         .cancelBookingRequest?.(bookingId, dto.reason)
         ?.catch(() => {});
+      if (actualRefundAmount > 0) {
+        this.companionClient
+          .syncBookingPaymentStatus?.(bookingId, 'refunded')
+          ?.catch(() => {});
+      }
     }
 
     // Process wallet refund ONLY if booking was actually paid
@@ -1223,6 +1270,54 @@ export class BookingService {
       this.logger.log(`[S2S] Booking ${bookingId} updated to counter_proposed`);
     } else if (status === 'in_progress' || status === 'active') {
       await this.prisma.$transaction(async (tx) => {
+        if (dto.extraMinutes && dto.extraMinutes > 0) {
+          const existingSession = await tx.customerSession.findFirst({
+            where: { bookingId },
+          });
+          const curMins =
+            existingSession?.totalMinutes ??
+            Math.round(Number(booking.durationHours || 1) * 60);
+          const nextMins = curMins + dto.extraMinutes;
+          const extraCharge = Math.max(
+            0,
+            Math.round(Number(booking.baseRate || 500) * (dto.extraMinutes / 60)),
+          );
+          await tx.customerBooking.update({
+            where: { id: bookingId, status: booking.status },
+            data: {
+              status: 'in_progress',
+              durationHours: Number((nextMins / 60).toFixed(2)),
+              totalAmount: { increment: extraCharge },
+            },
+          });
+          await tx.customerSession.updateMany({
+            where: { bookingId },
+            data: {
+              status: 'active',
+              totalMinutes: nextMins,
+              extensionMinutes: { increment: dto.extraMinutes },
+            },
+          });
+          await tx.customerNotification.create({
+            data: {
+              customerId: booking.customerId,
+              title: `Session Extended +${dto.extraMinutes} min`,
+              description: `${booking.companionName || 'Your companion'} confirmed a ${dto.extraMinutes}-minute session extension.`,
+              category: 'session',
+              icon: 'clock-plus-outline',
+              iconColor: '#D4AF37',
+              route: 'ActiveSessionScreen',
+              stack: 'LiveSessionStack',
+              routeParams: {
+                bookingId: booking.id,
+                companionId: booking.companionId,
+                companionName: booking.companionName,
+              },
+            },
+          });
+          return;
+        }
+
         await tx.customerBooking.update({
           where: { id: bookingId, status: booking.status },
           data: { status: 'in_progress' },
@@ -1298,11 +1393,19 @@ export class BookingService {
       }
       this.logger.log(`[S2S] Booking ${bookingId} transitioned to completed`);
     } else if (status === 'cancelled') {
+      const refundOnCompanionCancel =
+        booking.paymentStatus === 'completed' &&
+        ((process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
+          process.env.NODE_ENV !== 'production') ||
+          process.env.ALLOW_SIMULATED_REFUNDS === 'true');
+      const refundTotal = refundOnCompanionCancel ? Number(booking.totalAmount || 0) : 0;
+
       await this.prisma.$transaction(async (tx) => {
         await tx.customerBooking.update({
           where: { id: bookingId, status: booking.status },
           data: {
             status: 'cancelled',
+            ...(refundTotal > 0 ? { paymentStatus: 'refunded' } : {}),
             cancelReason: dto.reason || 'Cancelled by companion',
             cancelledAt: new Date(),
           },
@@ -1313,11 +1416,31 @@ export class BookingService {
           data: { status: 'cancelled' },
         });
 
+        if (refundTotal > 0) {
+          await tx.customerWallet.upsert({
+            where: { customerId: booking.customerId },
+            update: { balance: { increment: refundTotal } },
+            create: { customerId: booking.customerId, balance: refundTotal, currency: 'INR' },
+          });
+          await tx.customerTransaction.create({
+            data: {
+              customerId: booking.customerId,
+              bookingId,
+              type: 'refund',
+              amount: refundTotal,
+              description: `100% refund — companion cancelled booking`,
+              paymentSource: 'CoBuddy Wallet',
+              referenceId: `REF_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
+              status: 'completed',
+            },
+          });
+        }
+
         await tx.customerNotification.create({
           data: {
             customerId: booking.customerId,
             title: 'Booking Cancelled',
-            description: `Your booking was cancelled by ${booking.companionName || 'the companion'}.${dto.reason ? ` Reason: ${dto.reason}` : ''}`,
+            description: `Your booking was cancelled by ${booking.companionName || 'the companion'}.${dto.reason ? ` Reason: ${dto.reason}.` : ''}${refundTotal > 0 ? ` ₹${refundTotal.toLocaleString('en-IN')} has been refunded to your wallet.` : ''}`,
             category: 'booking',
             icon: 'calendar-remove',
             iconColor: '#E74C3C',
@@ -1366,10 +1489,15 @@ export class BookingService {
     booking: any,
     customerId: string,
   ): Promise<boolean> {
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: customerId },
-      select: { name: true, kycStatus: true },
-    });
+    const [customer, completedSessions] = await Promise.all([
+      this.prisma.customer.findUnique({
+        where: { id: customerId },
+        select: { name: true, kycStatus: true, spokenLanguages: true },
+      }),
+      this.prisma.customerBooking?.count?.({
+        where: { customerId, status: 'completed' },
+      }).catch(() => 0) ?? Promise.resolve(0),
+    ]);
     let initials = 'C.U.';
     if (customer?.name) {
       const parts = customer.name.trim().split(/\s+/);
@@ -1380,6 +1508,14 @@ export class BookingService {
       }
     }
     const isVerified = customer?.kycStatus === 'verified';
+    const customerTrustScore = Math.min(
+      100,
+      45 + (isVerified ? 35 : 0) + Math.min(20, completedSessions * 4),
+    );
+    const preferredLanguage =
+      Array.isArray(customer?.spokenLanguages) && customer.spokenLanguages.length > 0
+        ? customer.spokenLanguages[0]
+        : 'English';
 
     const companionBackendUrl =
       process.env.COMPANION_API_URL || 'http://localhost:4001';
@@ -1394,6 +1530,8 @@ export class BookingService {
       companionId: booking.companionId,
       customerId,
       customerInitials: initials,
+      customerTrustScore,
+      customerSessionCount: completedSessions,
       customerVerified: isVerified,
       customerSafetyConsent: booking.safetyAcknowledged === true,
       category: this.mapActivityToCategory(booking.activityName),
@@ -1406,7 +1544,7 @@ export class BookingService {
       proposedStart: startDate.toISOString(),
       proposedEnd: endDate.toISOString(),
       durationMinutes: Math.round((booking.durationHours || 1) * 60),
-      language: 'Unspecified',
+      language: preferredLanguage,
       estimatedEarning: booking.baseTotal,
       customerNote: booking.specialInstructions || undefined,
       expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
