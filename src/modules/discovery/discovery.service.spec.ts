@@ -9,8 +9,8 @@ describe('DiscoveryService activity booking contract', () => {
     const activities = discovery.getActivities();
 
     expect(activities.length).toBeGreaterThan(0);
-    expect(activities.map(({ id }) => id)).toEqual(configured.map(({ id }) => id));
-    expect(new Set(activities.map(({ id }) => id)).size).toBe(activities.length);
+    expect(activities.map(({ id }: { id: string }) => id)).toEqual(configured.map(({ id }: { id: string }) => id));
+    expect(new Set(activities.map(({ id }: { id: string }) => id)).size).toBe(activities.length);
     for (const activity of activities) {
       expect(activity.defaultTitle).toBeTruthy();
       expect(activity).not.toHaveProperty('price');
