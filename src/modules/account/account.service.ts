@@ -15,25 +15,46 @@ export class AccountService {
   constructor(private prisma: PrismaService, private companionClient: CompanionClientService) {}
 
   async getSettings(customerId: string) {
-    const setting = await this.prisma.customerSetting.findUnique({
+    let setting = await this.prisma.customerSetting.findUnique({
       where: { customerId },
     });
     if (!setting) {
-      return this.prisma.customerSetting.create({ data: { customerId } });
+      setting = await this.prisma.customerSetting.create({ data: { customerId } });
     }
-    return setting;
+    return {
+      ...setting,
+      appLanguage: setting.language ?? 'en',
+    };
   }
 
   async updateSettings(customerId: string, data: any) {
-    return this.prisma.customerSetting.upsert({
+    const cleanData: Record<string, unknown> = {};
+    if (typeof data.language === 'string') cleanData.language = data.language;
+    if (typeof data.bookingNotifications === 'boolean') cleanData.bookingNotifications = data.bookingNotifications;
+    if (typeof data.chatNotifications === 'boolean') cleanData.chatNotifications = data.chatNotifications;
+    if (typeof data.marketingNotifications === 'boolean') cleanData.marketingNotifications = data.marketingNotifications;
+    if (typeof data.safetyNotifications === 'boolean') cleanData.safetyNotifications = data.safetyNotifications;
+    if (typeof data.walletNotifications === 'boolean') cleanData.walletNotifications = data.walletNotifications;
+    if (typeof data.appLockEnabled === 'boolean') cleanData.appLockEnabled = data.appLockEnabled;
+    if (typeof data.isIncognito === 'boolean') cleanData.isIncognito = data.isIncognito;
+    if (typeof data.locationSharingEnabled === 'boolean') cleanData.locationSharingEnabled = data.locationSharingEnabled;
+    if (typeof data.locationEnabled === 'boolean' && cleanData.locationSharingEnabled === undefined) {
+      cleanData.locationSharingEnabled = data.locationEnabled;
+    }
+
+    const updated = await this.prisma.customerSetting.upsert({
       where: { customerId },
-      create: { customerId, ...data },
-      update: data,
+      create: { customerId, ...cleanData },
+      update: cleanData,
     });
+    return {
+      ...updated,
+      appLanguage: updated.language ?? 'en',
+    };
   }
 
   async getActiveSessions(customerId: string) {
-    return this.prisma.customerRefreshToken.findMany({
+    const tokens = await this.prisma.customerRefreshToken.findMany({
       where: { customerId },
       select: {
         id: true,
@@ -44,9 +65,24 @@ export class AccountService {
       },
       orderBy: { createdAt: 'desc' },
     });
+    return tokens.map((token, idx) => ({
+      ...token,
+      isCurrent: idx === 0,
+    }));
   }
 
   async revokeSession(customerId: string, sessionId: string) {
+    if (sessionId === 'others') {
+      const latest = await this.prisma.customerRefreshToken.findFirst({
+        where: { customerId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      });
+      await this.prisma.customerRefreshToken.deleteMany({
+        where: latest ? { customerId, id: { not: latest.id } } : { customerId },
+      });
+      return { message: 'All other device sessions revoked' };
+    }
     await this.prisma.customerRefreshToken.deleteMany({
       where: { id: sessionId, customerId },
     });
@@ -125,7 +161,7 @@ export class AccountService {
       bookingReminders: setting.bookingNotifications ?? true,
       bookingEmail: setting.bookingNotifications ?? true,
       chatPush: setting.chatNotifications ?? true,
-      walletAlerts: setting.bookingNotifications ?? true,
+      walletAlerts: setting.walletNotifications ?? true,
       reviewPush: setting.bookingNotifications ?? true,
       promoPush: setting.marketingNotifications ?? false,
       sosAlerts: true,
@@ -133,15 +169,47 @@ export class AccountService {
   }
 
   async updateNotificationPreferences(customerId: string, prefs: any) {
-    return this.prisma.customerSetting.update({
+    const existing = await this.getSettings(customerId);
+    const nextBooking =
+      prefs.bookings ?? prefs.bookingPush ?? prefs.bookingReminders ?? existing.bookingNotifications ?? true;
+    const nextChat = prefs.messages ?? prefs.chatPush ?? existing.chatNotifications ?? true;
+    const nextPromo = prefs.promotions ?? prefs.promoPush ?? existing.marketingNotifications ?? false;
+    const nextWallet = prefs.walletAlerts ?? existing.walletNotifications ?? true;
+
+    await this.prisma.customerSetting.update({
       where: { customerId },
       data: {
-        bookingNotifications: prefs.bookings ?? prefs.bookingPush ?? prefs.bookingReminders ?? true,
-        chatNotifications: prefs.messages ?? prefs.chatPush ?? true,
-        marketingNotifications: prefs.promotions ?? prefs.promoPush ?? false,
-        safetyNotifications: prefs.safety ?? true,
+        bookingNotifications: nextBooking,
+        chatNotifications: nextChat,
+        marketingNotifications: nextPromo,
+        walletNotifications: nextWallet,
+        safetyNotifications: existing.safetyNotifications ?? true,
       },
     });
+    return this.getNotificationPreferences(customerId);
+  }
+
+  async requestDataExport(customerId: string) {
+    const [customer, setting, bookingsCount, transactionsCount] = await Promise.all([
+      this.prisma.customer.findUnique({
+        where: { id: customerId },
+        select: { id: true, name: true, phone: true, city: true, gender: true, age: true, kycStatus: true, createdAt: true },
+      }),
+      this.getSettings(customerId),
+      this.prisma.customerBooking.count({ where: { customerId } }),
+      this.prisma.customerTransaction.count({ where: { customerId } }),
+    ]);
+    if (!customer) throw new NotFoundException('Customer not found');
+    return {
+      success: true,
+      exportedAt: new Date().toISOString(),
+      message: 'Account data summary prepared.',
+      archive: {
+        profile: customer,
+        settings: setting,
+        stats: { bookingsCount, transactionsCount },
+      },
+    };
   }
 
   async getLanguages(customerId: string) {

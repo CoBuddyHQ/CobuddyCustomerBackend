@@ -358,15 +358,15 @@ export class SessionService {
 
   async submitFeedback(customerId: string, sessionId: string, sentiment: 'up' | 'down', tags: string[]) {
     const session = await this.prisma.customerSession.findFirst({
-      where: { id: sessionId, customerId, status: 'completed' },
+      where: { OR: [{ id: sessionId }, { bookingId: sessionId }], customerId, status: 'completed' },
     });
     if (!session) throw new NotFoundException('Completed session not found');
 
     await this.prisma.customerSessionFeedback.upsert({
-      where: { sessionId },
+      where: { sessionId: session.id },
       update: { sentiment, tags },
       create: {
-        sessionId,
+        sessionId: session.id,
         customerId,
         sentiment,
         tags,

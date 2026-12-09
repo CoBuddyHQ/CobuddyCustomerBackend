@@ -545,10 +545,10 @@ export class BookingService {
     if (filter === 'pending') {
       where.status = { in: ['pending', 'counter_proposed'] };
     } else if (filter === 'accepted') {
-      where.status = { in: ['accepted', 'confirmed', 'in_progress'] };
+      where.status = { in: ['accepted', 'payment_pending', 'confirmed', 'in_progress'] };
     } else if (filter === 'history') {
       where.status = {
-        in: ['completed', 'declined', 'cancelled', 'expired', 'refunded'],
+        in: ['completed', 'declined', 'cancelled', 'expired', 'refunded', 'disputed'],
       };
     }
 

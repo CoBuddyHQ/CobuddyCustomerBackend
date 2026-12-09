@@ -28,6 +28,10 @@ export class ProfileService {
   }
 
   async updateProfile(customerId: string, dto: UpdateProfileDto) {
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { isOnboardingComplete: true, onboardingStep: true },
+    });
     const customer = await this.prisma.customer.update({
       where: { id: customerId },
       data: {
@@ -38,7 +42,7 @@ export class ProfileService {
         ...(dto.gender !== undefined && { gender: dto.gender }),
         ...(dto.city !== undefined && { city: dto.city }),
         ...(dto.photoUrl !== undefined && { photoUrl: dto.photoUrl }),
-        onboardingStep: 'interests',
+        ...(existing?.isOnboardingComplete ? {} : { onboardingStep: 'interests' }),
       },
       include: { kyc: true, settings: true, wallet: true },
     });

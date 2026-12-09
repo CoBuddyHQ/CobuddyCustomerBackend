@@ -73,8 +73,32 @@ export class SystemController {
             .filter(Boolean)
         : ADMIN_VALUES.venue.allowedPlaceTypes;
 
+    const rawPolicy = bundle.bookingPolicy || {};
+    const rawTiers = Array.isArray(rawPolicy.cancellationRefundTiers)
+      ? rawPolicy.cancellationRefundTiers
+      : [];
+
     return {
       ...ADMIN_VALUES,
+      ...(rawTiers.length >= 3
+        ? {
+            cancellationRefundTiers: {
+              tier1: {
+                minHours: Number(rawTiers[0]?.noticeHoursMin ?? ADMIN_VALUES.cancellationRefundTiers.tier1.minHours),
+                refundPercent: Number(rawTiers[0]?.refundPercent ?? ADMIN_VALUES.cancellationRefundTiers.tier1.refundPercent),
+              },
+              tier2: {
+                minHours: Number(rawTiers[1]?.noticeHoursMin ?? ADMIN_VALUES.cancellationRefundTiers.tier2.minHours),
+                maxHours: Number(rawTiers[1]?.noticeHoursMax ?? ADMIN_VALUES.cancellationRefundTiers.tier2.maxHours),
+                refundPercent: Number(rawTiers[1]?.refundPercent ?? ADMIN_VALUES.cancellationRefundTiers.tier2.refundPercent),
+              },
+              tier3: {
+                maxHours: Number(rawTiers[2]?.noticeHoursMax ?? ADMIN_VALUES.cancellationRefundTiers.tier3.maxHours),
+                refundPercent: Number(rawTiers[2]?.refundPercent ?? ADMIN_VALUES.cancellationRefundTiers.tier3.refundPercent),
+              },
+            },
+          }
+        : {}),
       walletBalanceLimits: {
         nonKycMax:
           sys.walletBalanceLimits?.nonKycMax ??

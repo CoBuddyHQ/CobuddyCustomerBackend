@@ -7,6 +7,10 @@ export class UpdateSettingsDto {
   @ApiPropertyOptional() @IsOptional() @IsBoolean() marketingNotifications?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() safetyNotifications?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsString() @IsIn(['en', 'hi', 'te', 'ta', 'mr', 'bn', 'gu', 'kn', 'ml', 'pa']) language?: string;
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() appLockEnabled?: boolean;
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() isIncognito?: boolean;
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() locationSharingEnabled?: boolean;
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() walletNotifications?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() locationEnabled?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() darkMode?: boolean;
 }
@@ -16,6 +20,7 @@ export class UpdateNotificationPrefsDto {
   @ApiPropertyOptional() @IsOptional() @IsBoolean() messages?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() promotions?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() safety?: boolean;
+  @ApiPropertyOptional() @IsOptional() @IsBoolean() walletAlerts?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() bookingPush?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() bookingReminders?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() chatPush?: boolean;

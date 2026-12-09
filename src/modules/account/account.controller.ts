@@ -103,6 +103,12 @@ export class AccountController {
     return this.accountService.submitReactivationRequest(body);
   }
 
+  @Post('data-export')
+  @ApiOperation({ summary: 'Export customer account summary data' })
+  requestDataExport(@CurrentCustomer() customer: any) {
+    return this.accountService.requestDataExport(customer.id);
+  }
+
   @Post('change-mobile/request-otp')
   @ApiOperation({ summary: 'Request OTPs for old and new mobile numbers' })
   requestChangeMobileOtp(

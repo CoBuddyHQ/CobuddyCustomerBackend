@@ -232,7 +232,11 @@ describe('SessionService', () => {
     await expect(service.submitFeedback('customer-1', 'session-1', 'up', ['Punctual']))
       .resolves.toEqual({ message: 'Feedback submitted successfully' });
     expect(prisma.customerSession.findFirst).toHaveBeenCalledWith({
-      where: { id: 'session-1', customerId: 'customer-1', status: 'completed' },
+      where: {
+        OR: [{ id: 'session-1' }, { bookingId: 'session-1' }],
+        customerId: 'customer-1',
+        status: 'completed',
+      },
     });
     expect(prisma.customerSessionFeedback.upsert).toHaveBeenCalled();
   });
