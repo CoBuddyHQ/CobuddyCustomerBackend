@@ -21,8 +21,8 @@ export class RedisService implements OnModuleDestroy {
     if (isValidRedisUrl(this.redisUrl)) {
       this.client = createRedisClient(this.redisUrl, {
         keyPrefix: 'customer:',
-        connectTimeout: 5_000,
-        commandTimeout: 3_000,
+        connectTimeout: 8_000,
+        commandTimeout: 5_000,
         maxRetriesPerRequest: 2,
         lazyConnect: true,
         logger: this.logger,
@@ -74,8 +74,8 @@ export class RedisService implements OnModuleDestroy {
     }
     this.throttleClient = createRedisClient(this.redisUrl, {
       keyPrefix: 'customer:throttle:',
-      connectTimeout: 5_000,
-      commandTimeout: 3_000,
+      connectTimeout: 8_000,
+      commandTimeout: 5_000,
       maxRetriesPerRequest: 1,
       lazyConnect: true,
       logger: this.logger,

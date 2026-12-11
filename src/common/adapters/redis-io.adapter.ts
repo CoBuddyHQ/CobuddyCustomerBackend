@@ -23,23 +23,32 @@ export class RedisIoAdapter extends IoAdapter {
     }
 
     const url = redisUrl!.trim();
+    const connectTimeoutMs = 8_000;
     const pubClient = createRedisClient(url, {
-      connectTimeout: 5_000,
-      commandTimeout: 3_000,
-      maxRetriesPerRequest: 2,
-      lazyConnect: true,
+      connectTimeout: connectTimeoutMs,
+      commandTimeout: 5_000,
+      maxRetriesPerRequest: 1,
+      lazyConnect: false,
       logger: this.logger,
     });
     const subClient = createRedisClient(url, {
-      connectTimeout: 5_000,
-      commandTimeout: 3_000,
-      maxRetriesPerRequest: 2,
-      lazyConnect: true,
+      connectTimeout: connectTimeoutMs,
+      commandTimeout: 5_000,
+      maxRetriesPerRequest: 1,
+      lazyConnect: false,
       logger: this.logger,
     });
 
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.all([pubClient.ping(), subClient.ping()]);
+      await Promise.race([
+        Promise.all([pubClient.ping(), subClient.ping()]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`Socket.IO Redis adapter connection timed out after ${connectTimeoutMs}ms`));
+          }, connectTimeoutMs);
+        }),
+      ]);
       this.pubClient = pubClient;
       this.subClient = subClient;
       this.adapterConstructor = createAdapter(pubClient as any, subClient as any, {
@@ -51,6 +60,8 @@ export class RedisIoAdapter extends IoAdapter {
       this.logger.warn(`Socket.IO Redis adapter unavailable; using local adapter: ${err?.message || 'error'}`);
       await Promise.all([closeRedisClient(pubClient), closeRedisClient(subClient)]);
       return false;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 

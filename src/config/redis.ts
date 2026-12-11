@@ -13,8 +13,8 @@ export interface CreateRedisClientOptions {
   logger?: Logger;
 }
 
-const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
-const DEFAULT_COMMAND_TIMEOUT_MS = 3_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 8_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 5_000;
 const MAX_RETRY_DELAY_MS = 5_000;
 
 export function boundedRedisRetryStrategy(times: number): number {
