@@ -9,14 +9,16 @@ import {
   WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger, Inject, forwardRef } from '@nestjs/common';
+import { Logger, Inject, Optional, forwardRef } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ChatService } from './chat.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { parseCorsOrigin } from '../../config/redis';
 
 @WebSocketGateway({
   cors: {
-    origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : '*',
+    origin: parseCorsOrigin(process.env.CORS_ORIGIN, process.env.NODE_ENV === 'production'),
     credentials: true,
   },
   namespace: 'chat',
@@ -34,6 +36,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly chatService: ChatService,
     private readonly jwtService: JwtService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly redisService?: RedisService,
   ) {}
 
   public isUserOnline(userId?: string | null): boolean {
@@ -124,6 +127,7 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       // Update real presence
       const count = (this.presenceMap.get(userId) || 0) + 1;
       this.presenceMap.set(userId, count);
+      await this.redisService?.setWithTtl(`presence:${userId}`, String(count), 3600).catch(() => {});
 
       if (count === 1) {
         this.server.emit('presence_change', { userId, isOnline: true });
@@ -142,13 +146,29 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       const count = (this.presenceMap.get(user.id) || 1) - 1;
       if (count <= 0) {
         this.presenceMap.delete(user.id);
+        void this.redisService?.del(`presence:${user.id}`).catch(() => {});
         this.server.emit('presence_change', { userId: user.id, isOnline: false });
         this.logger.log(`User ${user.id} went offline`);
       } else {
         this.presenceMap.set(user.id, count);
+        void this.redisService?.setWithTtl(`presence:${user.id}`, String(count), 3600).catch(() => {});
       }
     }
     this.logger.log(`Socket ${client.id} disconnected`);
+  }
+
+  // ── Leave Conversation Room ───────────────────────────────────────────────
+  @SubscribeMessage('leave_conversation')
+  handleLeaveConversation(
+    @MessageBody() data: { conversationId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    if (data?.conversationId) {
+      const room = `conversation_${data.conversationId}`;
+      void client.leave(room);
+      return { event: 'left', conversationId: data.conversationId, room };
+    }
+    return { event: 'left' };
   }
 
   // ── Join Conversation Room ────────────────────────────────────────────────

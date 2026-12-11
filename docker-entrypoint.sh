@@ -29,17 +29,17 @@ if [ "$NODE_ENV" = "production" ]; then
   fi
   echo ""
   echo "[4/4] Starting NestJS in Production mode..."
-  echo "      Port: 4002"
-  echo "      Health: http://localhost:4002/health"
+  echo "      Port: ${PORT:-4002}"
+  echo "      Health: http://localhost:${PORT:-4002}/health"
   echo ""
   exec node dist/main
 else
   echo "      Syncing schema (development)..."
-  npx prisma db push --skip-generate --accept-data-loss || true
+  npx prisma db push --skip-generate || true
   echo ""
   echo "[4/4] Starting NestJS application..."
-  echo "      Port: 4002"
-  echo "      Health: http://localhost:4002/health"
+  echo "      Port: ${PORT:-4002}"
+  echo "      Health: http://localhost:${PORT:-4002}/health"
   echo ""
   exec node dist/main
 fi

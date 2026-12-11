@@ -63,4 +63,59 @@ describe('ReviewsService downstream sync retry', () => {
     expect(where.OR[0].OR[1].companionSyncAttemptedAt.lte).toBeInstanceOf(Date);
     expect(where.OR[1].OR[1].adminSyncAttemptedAt.lte).toBeInstanceOf(Date);
   });
+
+  it('omits null optional review fields so strict downstream DTO validation does not reject star-only reviews', async () => {
+    const review = {
+      id: 'review-star-only',
+      bookingId: 'booking-star',
+      customerId: 'customer-1',
+      companionId: 'companion-1',
+      rating: 5,
+      comment: null,
+      tags: [],
+      punctuality: null,
+      communication: null,
+      behavior: null,
+      companionSyncedAt: null,
+      adminSyncedAt: null,
+      customer: { name: 'Riya Patel' },
+    };
+    const prisma = {
+      customerReview: {
+        findMany: jest.fn().mockResolvedValue([review]),
+        update: jest.fn().mockResolvedValue(review),
+      },
+    };
+    const companionClient = {
+      syncReviewToCompanion: jest.fn().mockResolvedValue({ success: true }),
+      syncReviewToAdmin: jest.fn().mockResolvedValue({ success: true }),
+    };
+    const service = new ReviewsService(prisma as any, companionClient as any);
+
+    await service.retryPendingReviewSyncs();
+
+    const companionPayload = companionClient.syncReviewToCompanion.mock.calls[0][1];
+    const adminPayload = companionClient.syncReviewToAdmin.mock.calls[0][0];
+
+    expect(companionPayload).toEqual({
+      bookingId: 'booking-star',
+      customerId: 'customer-1',
+      customerInitials: 'R.P.',
+      rating: 5,
+      tags: [],
+    });
+    expect('comment' in companionPayload).toBe(false);
+    expect('punctuality' in companionPayload).toBe(false);
+    expect('communication' in companionPayload).toBe(false);
+    expect('behavior' in companionPayload).toBe(false);
+
+    expect(adminPayload).toEqual({
+      bookingId: 'booking-star',
+      byCustomerId: 'customer-1',
+      toCompanionId: 'companion-1',
+      rating: 5,
+      tagCodes: [],
+    });
+    expect('text' in adminPayload).toBe(false);
+  });
 });

@@ -48,6 +48,7 @@ logs
 backups/
 *.sql
 *.sql.gz
+!prisma/migrations/**/*.sql
 
 # Uploads & User generated content
 uploads/

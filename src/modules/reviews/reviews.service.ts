@@ -7,6 +7,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 @Injectable()
 export class ReviewsService {
   private readonly logger = new Logger(ReviewsService.name);
+  private readonly inFlightSyncs = new Set<string>();
 
   constructor(
     private prisma: PrismaService,
@@ -116,55 +117,94 @@ export class ReviewsService {
   }
 
   private async syncReviewDownstream(review: any, knownInitials?: string): Promise<void> {
-    const initials = knownInitials || this.customerInitials(review.customer?.name);
-    if (!review.companionSyncedAt) {
-      const attemptedAt = new Date();
-      await this.prisma.customerReview.update({
-        where: { id: review.id },
-        data: { companionSyncAttemptedAt: attemptedAt },
-      });
-      try {
-        await this.companionClient.syncReviewToCompanion(review.companionId, {
-          bookingId: review.bookingId,
-          customerId: review.customerId,
-          customerInitials: initials,
-          rating: review.rating,
-          comment: review.comment,
-          tags: review.tags || [],
-          punctuality: review.punctuality,
-          communication: review.communication,
-          behavior: review.behavior,
-        });
-        await this.prisma.customerReview.update({
-          where: { id: review.id },
-          data: { companionSyncedAt: new Date() },
-        });
-      } catch {
-        this.logger.warn('Customer review is queued for Companion sync retry.');
-      }
+    if (review?.id && this.inFlightSyncs.has(review.id)) {
+      return;
+    }
+    if (review?.id) {
+      this.inFlightSyncs.add(review.id);
     }
 
-    if (!review.adminSyncedAt) {
-      const attemptedAt = new Date();
-      await this.prisma.customerReview.update({
-        where: { id: review.id },
-        data: { adminSyncAttemptedAt: attemptedAt },
-      });
-      try {
-        await this.companionClient.syncReviewToAdmin({
-          bookingId: review.bookingId,
-          byCustomerId: review.customerId,
-          toCompanionId: review.companionId,
-          rating: review.rating,
-          text: review.comment,
-          tagCodes: review.tags || [],
-        });
+    try {
+      const initials = knownInitials || this.customerInitials(review.customer?.name);
+      const trimmedComment =
+        typeof review.comment === 'string' && review.comment.trim().length > 0
+          ? review.comment.trim()
+          : undefined;
+      const tags = Array.isArray(review.tags)
+        ? review.tags.filter((tag: unknown): tag is string => typeof tag === 'string' && tag.trim().length > 0)
+        : [];
+
+      if (!review.companionSyncedAt) {
+        const attemptedAt = new Date();
         await this.prisma.customerReview.update({
           where: { id: review.id },
-          data: { adminSyncedAt: new Date() },
+          data: { companionSyncAttemptedAt: attemptedAt },
         });
-      } catch {
-        this.logger.warn('Customer review is queued for Admin sync retry.');
+        try {
+          const companionPayload: Record<string, any> = {
+            bookingId: review.bookingId,
+            customerId: review.customerId,
+            customerInitials: initials,
+            rating: review.rating,
+            tags,
+          };
+          if (trimmedComment !== undefined) {
+            companionPayload.comment = trimmedComment;
+          }
+          if (typeof review.punctuality === 'number' && Number.isFinite(review.punctuality)) {
+            companionPayload.punctuality = review.punctuality;
+          }
+          if (typeof review.communication === 'number' && Number.isFinite(review.communication)) {
+            companionPayload.communication = review.communication;
+          }
+          if (typeof review.behavior === 'number' && Number.isFinite(review.behavior)) {
+            companionPayload.behavior = review.behavior;
+          }
+
+          await this.companionClient.syncReviewToCompanion(review.companionId, companionPayload);
+          await this.prisma.customerReview.update({
+            where: { id: review.id },
+            data: { companionSyncedAt: new Date() },
+          });
+        } catch (err: any) {
+          this.logger.warn(
+            `Customer review ${review.id} queued for Companion sync retry (${err?.message || 'sync failed'}).`,
+          );
+        }
+      }
+
+      if (!review.adminSyncedAt) {
+        const attemptedAt = new Date();
+        await this.prisma.customerReview.update({
+          where: { id: review.id },
+          data: { adminSyncAttemptedAt: attemptedAt },
+        });
+        try {
+          const adminPayload: Record<string, any> = {
+            bookingId: review.bookingId,
+            byCustomerId: review.customerId,
+            toCompanionId: review.companionId,
+            rating: review.rating,
+            tagCodes: tags,
+          };
+          if (trimmedComment !== undefined) {
+            adminPayload.text = trimmedComment;
+          }
+
+          await this.companionClient.syncReviewToAdmin(adminPayload);
+          await this.prisma.customerReview.update({
+            where: { id: review.id },
+            data: { adminSyncedAt: new Date() },
+          });
+        } catch (err: any) {
+          this.logger.warn(
+            `Customer review ${review.id} queued for Admin sync retry (${err?.message || 'sync failed'}).`,
+          );
+        }
+      }
+    } finally {
+      if (review?.id) {
+        this.inFlightSyncs.delete(review.id);
       }
     }
   }
