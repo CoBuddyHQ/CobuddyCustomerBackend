@@ -20,6 +20,16 @@ describe('Customer RedisService & CORS config', () => {
     await service.onModuleDestroy();
   });
 
+  it('treats template placeholder REDIS_URL values as not_configured', async () => {
+    process.env.REDIS_URL =
+      'rediss://:password@azure-redis-host.redis.cache.windows.net:6380';
+    const service = new RedisService();
+    expect(service.isConfigured()).toBe(false);
+    expect(service.createThrottleStorage()).toBeUndefined();
+    await expect(service.ping()).resolves.toBe('not_configured');
+    await service.onModuleDestroy();
+  });
+
   it('connects to Azure Managed Redis Cluster over TLS with isolated customer prefix', async () => {
     const ping = jest.fn().mockResolvedValue('PONG');
     const quit = jest.fn().mockResolvedValue('OK');

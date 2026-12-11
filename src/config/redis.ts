@@ -23,9 +23,30 @@ export function boundedRedisRetryStrategy(times: number): number {
 
 export function isValidRedisUrl(redisUrl?: string | null): boolean {
   if (!redisUrl) return false;
+  const trimmed = redisUrl.trim();
+  if (!trimmed) return false;
   try {
-    const parsed = new URL(redisUrl.trim());
-    return parsed.protocol === 'redis:' || parsed.protocol === 'rediss:';
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    const password = decodeURIComponent(parsed.password || '').toLowerCase();
+    if (
+      !host ||
+      host === 'azure-redis-host.redis.cache.windows.net' ||
+      host.startsWith('replace_with') ||
+      host.startsWith('your_') ||
+      host.startsWith('your-') ||
+      host.includes('<') ||
+      host.includes('>') ||
+      password === 'password' ||
+      password.startsWith('replace_with') ||
+      password.includes('<')
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
