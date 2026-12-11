@@ -505,7 +505,7 @@ export class CompanionClientService {
     try {
       const res = await fetch(endpoint, {
         headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) return this.cachedMasterBundle;
       const body: any = await res.json().catch(() => null);
