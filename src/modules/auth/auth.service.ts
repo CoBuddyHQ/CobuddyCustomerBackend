@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   UnauthorizedException,
   ServiceUnavailableException,
   Logger,
@@ -113,7 +114,17 @@ export class AuthService {
     let customer = await this.prisma.customer.findUnique({ where: { phone } });
     const isNewCustomer = !customer;
 
-    if (!customer) {
+    if (customer) {
+      if (customer.accountStatus === 'deleted') {
+        throw new ForbiddenException('This customer account has been deleted. Please contact support.');
+      }
+      if (customer.accountStatus === 'suspended') {
+        throw new ForbiddenException('This customer account is temporarily suspended. Please contact support.');
+      }
+      if (customer.accountStatus === 'deactivated') {
+        throw new ForbiddenException('This customer account is deactivated. Please contact support to reactivate.');
+      }
+    } else {
       customer = await this.prisma.customer.create({
         data: {
           phone,

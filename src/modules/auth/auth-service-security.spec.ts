@@ -1,4 +1,4 @@
-import { BadRequestException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { QA_TEST_OTP, RETIRED_QA_TEST_OTP } from '../../common/utils/otp-test.util';
@@ -94,6 +94,24 @@ describe('Customer AuthService OTP delivery and QA authorization', () => {
     await storeChallenge(normalOtp);
     await expect(service.verifyOtp({ phone: testPhone, otp: normalOtp })).resolves.toMatchObject({ isNewCustomer: false });
     expect(prisma.customerOtp.delete).toHaveBeenCalledWith({ where: { id: 'qa-challenge' } });
+  });
+
+  it.each([
+    ['deleted', { accountStatus: 'deleted' }, 'deleted'],
+    ['suspended', { accountStatus: 'suspended' }, 'suspended'],
+    ['deactivated', { accountStatus: 'deactivated' }, 'deactivated'],
+  ] as const)('rejects inactive customer accounts (%s) during verifyOtp without issuing tokens', async (_label, customerPatch, expectedWord) => {
+    enableQa();
+    await storeChallenge(QA_TEST_OTP);
+    prisma.customer.findUnique.mockResolvedValue({
+      id: 'qa-customer',
+      phone: testPhone,
+      ...customerPatch,
+    });
+    const rejection = service.verifyOtp({ phone: testPhone, otp: QA_TEST_OTP });
+    await expect(rejection).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(rejection).rejects.toThrow(expectedWord);
+    expect(prisma.customerRefreshToken.create).not.toHaveBeenCalled();
   });
 
   it.each(['production', 'unlisted'] as const)('never issues QA challenges for %s requests', async (reason) => {
