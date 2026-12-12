@@ -123,6 +123,9 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
         role,
         name: payload.name || payload.displayName || (role === 'companion' ? 'Companion' : role === 'staff' ? 'Staff Operator' : 'Customer'),
       };
+      if (typeof client.join === 'function') {
+        await client.join(`user_${userId}`);
+      }
 
       // Update real presence
       const count = (this.presenceMap.get(userId) || 0) + 1;
@@ -268,5 +271,14 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   public broadcastReadReceipt(conversationId: string, userId: string, role: string) {
     const room = `conversation_${conversationId}`;
     this.server.to(room).emit('messages_read', { conversationId, userId, role });
+  }
+
+  public emitCallSignalToUser(userId: string, signal: any) {
+    if (!this.server || !userId) return;
+    const room = `user_${userId}`;
+    this.server.to(room).emit('call_signal', signal);
+    if (signal?.event === 'call_initiate') {
+      this.server.to(room).emit('incoming_call', signal);
+    }
   }
 }

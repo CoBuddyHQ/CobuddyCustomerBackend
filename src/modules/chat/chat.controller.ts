@@ -97,4 +97,32 @@ export class ChatController {
       query || '',
     );
   }
+
+  @Post('conversations/:id/call/signal')
+  @ApiOperation({ summary: 'Relay real-time voice call signal to companion' })
+  relayCallSignal(
+    @CurrentCustomer() customer: any,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      callId: string;
+      event:
+        | 'call_initiate'
+        | 'call_ringing'
+        | 'call_accept'
+        | 'call_decline'
+        | 'call_end'
+        | 'webrtc_offer'
+        | 'webrtc_answer'
+        | 'webrtc_ice';
+      bookingId?: string;
+      data?: any;
+    },
+  ) {
+    return this.chatService.relayCallSignal(
+      { role: 'customer', id: customer.id, name: customer.name },
+      id,
+      body,
+    );
+  }
 }

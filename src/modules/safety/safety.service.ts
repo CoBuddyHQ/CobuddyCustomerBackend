@@ -115,7 +115,7 @@ export class SafetyService {
           status: 'RESOLVED_FALSE_ALARM',
           note: 'Marked safe by customer',
         }),
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(12000),
       }).catch(() => {});
     }
 

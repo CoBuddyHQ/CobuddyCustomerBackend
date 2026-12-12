@@ -554,7 +554,7 @@ export class BookingService {
 
     const bookings = await this.prisma.customerBooking.findMany({
       where,
-      include: { sessions: true },
+      include: { sessions: { orderBy: { createdAt: 'desc' } } },
       orderBy: { createdAt: 'desc' },
     });
 
@@ -591,9 +591,17 @@ export class BookingService {
 
   // ── GET BOOKING DETAIL ────────────────────────────────────────────────────
   async getBooking(customerId: string, bookingId: string) {
+    const cleanId = (bookingId || '').trim();
     const booking = await this.prisma.customerBooking.findFirst({
-      where: { id: bookingId, customerId },
-      include: { sessions: true },
+      where: {
+        customerId,
+        OR: [
+          { id: cleanId },
+          { bookingRef: cleanId },
+          { sessions: { some: { id: cleanId } } },
+        ],
+      },
+      include: { sessions: { orderBy: { createdAt: 'desc' } } },
     });
     if (!booking) throw new NotFoundException('Booking not found');
     return this.buildBookingResponse(booking);
@@ -951,11 +959,25 @@ export class BookingService {
     };
 
     const activeSession = booking.sessions?.[0];
+    const isTerminalBooking = [
+      'completed',
+      'cancelled',
+      'declined',
+      'expired',
+      'refunded',
+      'disputed',
+    ].includes(booking.status);
+    const effectiveBookingStatus =
+      activeSession?.status === 'completed' && !isTerminalBooking
+        ? 'completed'
+        : booking.status;
     const isLive =
-      activeSession?.status === 'active' ||
-      activeSession?.status === 'in_progress' ||
-      activeSession?.status === 'extending' ||
-      ['in_progress', 'active', 'ongoing', 'started'].includes(booking.status);
+      !isTerminalBooking &&
+      activeSession?.status !== 'completed' &&
+      (activeSession?.status === 'active' ||
+        activeSession?.status === 'in_progress' ||
+        activeSession?.status === 'extending' ||
+        ['in_progress', 'active', 'ongoing', 'started'].includes(effectiveBookingStatus));
 
     return {
       id: booking.id,
@@ -975,11 +997,13 @@ export class BookingService {
       time: booking.time,
       durationHours: booking.durationHours,
       specialInstructions: booking.specialInstructions,
-      requestStatus: isLive ? 'in_progress' : booking.status,
+      requestStatus: isLive ? 'in_progress' : effectiveBookingStatus,
       sessionStatus:
-        activeSession?.status ||
-        (isLive ? 'active' : (booking.status === 'accepted' ? 'upcoming' : undefined)),
-      status: isLive ? 'in_progress' : booking.status,
+        isTerminalBooking
+          ? (activeSession?.status || effectiveBookingStatus)
+          : (activeSession?.status ||
+            (isLive ? 'active' : (effectiveBookingStatus === 'accepted' ? 'upcoming' : undefined))),
+      status: isLive ? 'in_progress' : effectiveBookingStatus,
       sessionPassCode: activeSession?.passCode ?? null,
       startedAt: activeSession?.checkInTime?.toISOString() || (isLive ? (booking.acceptedAt || booking.createdAt) : null),
       checkInTime: activeSession?.checkInTime?.toISOString() || null,

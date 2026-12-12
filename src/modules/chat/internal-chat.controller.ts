@@ -90,6 +90,22 @@ export class InternalChatController {
 
   // ─── Admin S2S Endpoints ───────────────────────────────────────────────────
 
+  @Post('calls/relay')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S voice call signal relay from Companion Backend' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  relayInboundCallSignal(
+    @Body()
+    body: {
+      customerId?: string;
+      bookingId?: string;
+      conversationId?: string;
+      signal: any;
+    },
+  ) {
+    return this.chatService.handleInboundCallRelay(body);
+  }
+
   @Get('admin/conversations')
   @ApiOperation({ summary: 'Internal S2S search conversations for Admin Support' })
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })

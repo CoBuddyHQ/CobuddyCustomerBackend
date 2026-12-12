@@ -4,6 +4,7 @@ import {
   Get,
   Param,
   Res,
+  Req,
   Query,
   UseGuards,
   UseInterceptors,
@@ -112,6 +113,7 @@ export class UploadsController {
     @UploadedFile() file: Express.Multer.File,
     @CurrentCustomer() customer: any,
     @Query('isPrivate') isPrivate?: string,
+    @Req() req?: any,
   ) {
     if (!file) {
       throw new BadRequestException('No file provided or invalid file format');
@@ -148,13 +150,28 @@ export class UploadsController {
       ? `/api/v1/uploads/private/${file.filename}`
       : `/uploads/public/${file.filename}`;
 
+    let resolvedUrl = relativeUrl;
+    if (!isPriv) {
+      const configuredBase = (process.env.PUBLIC_MEDIA_BASE_URL || '').trim().replace(/\/+$/, '');
+      if (configuredBase) {
+        resolvedUrl = `${configuredBase}${relativeUrl}`;
+      } else if (req?.get?.('host')) {
+        const protoHeader = req.headers?.['x-forwarded-proto'];
+        const proto =
+          typeof protoHeader === 'string' && protoHeader.trim()
+            ? protoHeader.split(',')[0].trim()
+            : req.protocol || 'https';
+        resolvedUrl = `${proto}://${req.get('host')}${relativeUrl}`;
+      }
+    }
+
     return {
       filename: file.filename,
       originalName: file.originalname,
       mimetype: file.mimetype,
       size: file.size,
       isPrivate: isPriv,
-      url: relativeUrl,
+      url: resolvedUrl,
     };
   }
 

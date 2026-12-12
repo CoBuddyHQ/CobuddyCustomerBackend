@@ -895,4 +895,140 @@ export class ChatService {
 
     this.chatGateway.broadcastNewMessage(conv.id, replyMsg);
   }
+
+  // ── 8. Real-Time Call Signaling Relay ──────────────────────────────────────
+  async relayCallSignal(
+    sender: ParticipantIdentity,
+    targetId: string,
+    payload: {
+      callId: string;
+      event: string;
+      bookingId?: string;
+      data?: any;
+    },
+  ) {
+    if (!payload?.callId || !payload?.event) {
+      throw new BadRequestException('callId and event are required');
+    }
+
+    let conv = await this.prisma.customerConversation.findUnique({
+      where: { id: targetId },
+    });
+    if (!conv && targetId) {
+      conv = await this.prisma.customerConversation.findUnique({
+        where: { bookingId: targetId },
+      });
+    }
+    if (!conv && targetId) {
+      conv = await this.prisma.customerConversation.findFirst({
+        where: {
+          OR: [
+            { customerId: sender.id, companionId: targetId },
+            { companionId: sender.id, customerId: targetId },
+          ],
+        },
+        orderBy: { updatedAt: 'desc' },
+      });
+    }
+    if (!conv) {
+      throw new NotFoundException('Conversation not found for call signaling');
+    }
+    if (conv.customerId !== sender.id) {
+      throw new ForbiddenException('Not authorized for this call');
+    }
+    if (conv.status === 'closed') {
+      throw new BadRequestException('Calls are unavailable on cancelled bookings.');
+    }
+    if (conv.companionId && conv.customerId) {
+      const isBlocked = await this.prisma.customerBlock.findFirst({
+        where: {
+          OR: [
+            { blockerId: conv.customerId, blockedId: conv.companionId },
+            { blockerId: conv.companionId, blockedId: conv.customerId },
+          ],
+        },
+      });
+      if (isBlocked) {
+        throw new BadRequestException('Cannot call a blocked participant.');
+      }
+    }
+
+    const signal = {
+      callId: payload.callId,
+      event: payload.event,
+      bookingId: payload.bookingId || conv.bookingId || undefined,
+      conversationId: conv.id,
+      companionId: conv.companionId || undefined,
+      customerId: conv.customerId,
+      fromRole: 'customer',
+      fromId: sender.id,
+      fromName: sender.name || conv.customerName || 'Customer',
+      data: payload.data ?? null,
+      timestamp: new Date().toISOString(),
+    };
+
+    const companionApiUrl = (process.env.COMPANION_API_URL || 'http://localhost:4001').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!internalSecret) {
+      this.logger.warn('INTERNAL_SERVICE_SECRET missing; cannot relay call signal to companion backend');
+      return { relayed: false, reason: 'S2S secret missing' };
+    }
+
+    const res = await fetch(`${companionApiUrl}/api/v1/internal/calls/relay`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Service-Key': internalSecret,
+      },
+      body: JSON.stringify({
+        companionId: conv.companionId,
+        bookingId: conv.bookingId,
+        conversationId: conv.id,
+        signal,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+
+    const ok = res.ok;
+    if (!ok) {
+      this.logger.warn(`[Call Relay] Companion backend returned ${res.status} for ${payload.event}`);
+    }
+    return { relayed: ok, callId: payload.callId, event: payload.event };
+  }
+
+  async handleInboundCallRelay(body: {
+    customerId?: string;
+    bookingId?: string;
+    conversationId?: string;
+    signal: any;
+  }) {
+    let customerId = body?.customerId;
+    if (!customerId && body?.conversationId) {
+      const conv = await this.prisma.customerConversation.findUnique({
+        where: { id: body.conversationId },
+        select: { customerId: true },
+      });
+      customerId = conv?.customerId;
+    }
+    if (!customerId && body?.bookingId) {
+      const booking = await this.prisma.customerBooking.findFirst({
+        where: {
+          OR: [
+            { id: body.bookingId },
+            { bookingRef: body.bookingId },
+            { sessions: { some: { id: body.bookingId } } },
+          ],
+        },
+        select: { customerId: true },
+      });
+      customerId = booking?.customerId;
+    }
+
+    if (!customerId || !body?.signal) {
+      return { delivered: false, reason: 'Recipient customer not resolved' };
+    }
+
+    this.chatGateway.emitCallSignalToUser(customerId, body.signal);
+    return { delivered: true, customerId, event: body.signal?.event };
+  }
 }
