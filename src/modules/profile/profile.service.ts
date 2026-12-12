@@ -46,6 +46,7 @@ export class ProfileService {
       },
       include: { kyc: true, settings: true, wallet: true },
     });
+    this.syncCustomerToAdmin(customer);
     return this.buildEnrichedProfile(customer);
   }
 
@@ -62,7 +63,32 @@ export class ProfileService {
       },
       include: { kyc: true, settings: true, wallet: true },
     });
+    this.syncCustomerToAdmin(customer);
     return { message: 'Onboarding complete', customer: await this.buildEnrichedProfile(customer) };
+  }
+
+  private syncCustomerToAdmin(customer: any) {
+    const adminUrl = process.env.ADMIN_API_URL;
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminUrl || !secret || !customer?.id || !customer?.phone) return;
+    fetch(`${adminUrl.replace(/\/+$/, '')}/api/internal/customers/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Service-Key': secret,
+      },
+      body: JSON.stringify({
+        id: customer.id,
+        name: customer.name || 'CoBuddy Member',
+        phone: customer.phone,
+        email: customer.email || undefined,
+        city: customer.city || undefined,
+        gender: customer.gender || undefined,
+        kycStatus: customer.kycStatus,
+        accountStatus: customer.accountStatus,
+      }),
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => {});
   }
 
   async updatePhoto(customerId: string, photoUrl: string) {

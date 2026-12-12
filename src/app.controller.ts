@@ -2,6 +2,7 @@ import { Controller, Get, Optional, ServiceUnavailableException } from '@nestjs/
 import { SkipThrottle } from '@nestjs/throttler';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisService, RedisHealthStatus } from './common/redis/redis.service';
+import { isValidRedisUrl } from './config/redis';
 
 @SkipThrottle()
 @Controller('health')
@@ -36,8 +37,9 @@ export class AppController {
     const redisStatus: RedisHealthStatus = this.redisService
       ? await this.redisService.ping()
       : 'not_configured';
+    const hasValidRedis = isValidRedisUrl(process.env.REDIS_URL);
     const isRedisRequired =
-      process.env.NODE_ENV === 'production' || Boolean(process.env.REDIS_URL?.trim());
+      hasValidRedis || (process.env.NODE_ENV === 'production' && redisStatus === 'disconnected');
     const isRedisHealthy = isRedisRequired
       ? redisStatus === 'connected'
       : redisStatus !== 'disconnected';
