@@ -87,7 +87,7 @@ export class ProfileService {
         kycStatus: customer.kycStatus,
         accountStatus: customer.accountStatus,
       }),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(12000),
     }).catch(() => {});
   }
 

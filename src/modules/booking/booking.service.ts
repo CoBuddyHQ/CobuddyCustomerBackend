@@ -1583,7 +1583,7 @@ export class BookingService {
             'x-internal-service-key': internalToken,
           },
           body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(12000),
         },
       );
 

@@ -251,7 +251,7 @@ export class KycService {
           selfieUrl: kyc.selfieUrl || 'pending',
           status: 'PENDING_MANUAL_REVIEW',
         }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       this.logger.log(`Synced KYC case for customer ${customerId} to Admin verification queue.`);
     } catch (err: any) {

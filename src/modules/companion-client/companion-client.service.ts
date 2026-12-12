@@ -82,7 +82,7 @@ export class CompanionClientService {
     try {
       let res = await fetch(primaryUrl.toString(), {
         headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
 
       if (!res.ok) {
@@ -119,7 +119,7 @@ export class CompanionClientService {
     try {
       const res = await fetch(primaryUrl, {
         headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
 
       if (res.status === 404) {
@@ -163,7 +163,7 @@ export class CompanionClientService {
       }
       const res = await fetch(url.toString(), {
         headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
       if (!res.ok) {
@@ -287,7 +287,7 @@ export class CompanionClientService {
       method: 'POST',
       headers: this.getHeaders(correlationId),
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(12000),
     });
 
     if (res.status === 409) {
@@ -321,7 +321,7 @@ export class CompanionClientService {
         method: 'PATCH',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
     } catch {
@@ -360,7 +360,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify({ action }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
     } catch {
@@ -407,7 +407,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
       if (!res.ok) {
@@ -438,7 +438,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         const errBody = await res.text().catch(() => '');
@@ -463,7 +463,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
       if (!res.ok) {
@@ -529,7 +529,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload || {}),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
         redirect: 'error',
       });
       if (res.status === 404) throw new NotFoundException('Companion session not found.');
@@ -568,7 +568,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify({ extraMinutes }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(`[CompanionClient] [${correlationId}] Extend session returned ${res.status}`);
@@ -588,7 +588,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify({ amount }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(`[CompanionClient] [${correlationId}] Tip S2S sync returned ${res.status}`);
@@ -619,7 +619,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(
@@ -652,7 +652,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(
@@ -678,7 +678,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify({ reason }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(
@@ -710,7 +710,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(
@@ -739,7 +739,7 @@ export class CompanionClientService {
         method: 'POST',
         headers: this.getHeaders(correlationId),
         body: JSON.stringify({ paymentStatus }),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
         this.logger.warn(

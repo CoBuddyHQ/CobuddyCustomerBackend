@@ -724,7 +724,7 @@ export class ChatService {
         conversationId: conv.id,
         message,
       }),
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(12000),
     });
   }
 
