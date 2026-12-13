@@ -3,6 +3,12 @@ import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { SafetyService } from './safety.service';
+import {
+  TriggerSosDto,
+  CreateTrustedContactDto,
+  UpdateTrustedContactDto,
+  CreateIncidentReportDto,
+} from './dto/safety.dto';
 
 @ApiTags('Safety')
 @ApiBearerAuth('customer-jwt')
@@ -15,7 +21,7 @@ export class SafetyController {
   @ApiOperation({ summary: 'Trigger emergency SOS alert' })
   triggerSOS(
     @CurrentCustomer() customer: any,
-    @Body() body: { sessionId?: string; lat?: number; lng?: number },
+    @Body() body: TriggerSosDto,
   ) {
     return this.safetyService.triggerSOS(customer.id, body.sessionId, body.lat, body.lng);
   }
@@ -42,7 +48,7 @@ export class SafetyController {
   @ApiOperation({ summary: 'Add trusted contact' })
   addTrustedContact(
     @CurrentCustomer() customer: any,
-    @Body() body: { name: string; phone: string; relationship: string },
+    @Body() body: CreateTrustedContactDto,
   ) {
     return this.safetyService.addTrustedContact(customer.id, body);
   }
@@ -52,7 +58,7 @@ export class SafetyController {
   updateTrustedContact(
     @CurrentCustomer() customer: any,
     @Param('id') id: string,
-    @Body() body: Partial<{ name: string; phone: string; relationship: string }>,
+    @Body() body: UpdateTrustedContactDto,
   ) {
     return this.safetyService.updateTrustedContact(customer.id, id, body);
   }
@@ -67,7 +73,7 @@ export class SafetyController {
   @ApiOperation({ summary: 'Submit incident report' })
   createIncidentReport(
     @CurrentCustomer() customer: any,
-    @Body() body: { companionId?: string; bookingId?: string; description: string; evidenceUrls?: string[] },
+    @Body() body: CreateIncidentReportDto,
   ) {
     return this.safetyService.createIncidentReport(customer.id, body);
   }

@@ -142,6 +142,18 @@ export class CreateBookingDto {
   @IsString()
   @IsOptional()
   specialInstructions?: string;
+
+  @ApiPropertyOptional({ description: 'Last quoted per-hour rate seen by customer for drift detection' })
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  quotedHourlyRate?: number;
+
+  @ApiPropertyOptional({ description: 'Last quoted total payable amount seen by customer for drift detection' })
+  @IsNumber()
+  @Min(0)
+  @IsOptional()
+  quotedTotalAmount?: number;
 }
 
 export class BookingPriceQuoteDto {

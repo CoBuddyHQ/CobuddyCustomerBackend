@@ -1,5 +1,14 @@
-import { IsString, IsOptional, IsInt, Min, Max } from 'class-validator';
-import { Transform } from 'class-transformer';
+import {
+  IsString,
+  IsOptional,
+  IsInt,
+  IsBoolean,
+  IsArray,
+  ValidateNested,
+  Min,
+  Max,
+} from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
 const emptyToUndefined = ({ value }: { value: unknown }) => {
@@ -89,26 +98,67 @@ export class CompleteOnboardingDto {
   age?: number;
 }
 
+export class AcceptedPolicyItemDto {
+  @ApiPropertyOptional({ example: '906b61ab-dcad-43c1-8b1e-46a24ad22932' })
+  @IsOptional()
+  @IsString()
+  policyId?: string;
+
+  @ApiPropertyOptional({ example: 'TERMS' })
+  @IsOptional()
+  @IsString()
+  docKey?: string;
+
+  @ApiPropertyOptional({ example: '1.0' })
+  @IsOptional()
+  @IsString()
+  version?: string;
+}
+
 export class SubmitLegalConsentDto {
   @ApiPropertyOptional({ example: true })
   @IsOptional()
+  @IsBoolean()
   tosAccepted?: boolean;
 
   @ApiPropertyOptional({ example: true })
   @IsOptional()
+  @IsBoolean()
   privacyAccepted?: boolean;
 
   @ApiPropertyOptional({ example: true })
   @IsOptional()
+  @IsBoolean()
   communityGuidelinesAccepted?: boolean;
 
   @ApiPropertyOptional({ example: true })
   @IsOptional()
+  @IsBoolean()
   safetyAgreementAccepted?: boolean;
 
   @ApiPropertyOptional({ example: true })
   @IsOptional()
+  @IsBoolean()
   allAccepted?: boolean;
+
+  @ApiPropertyOptional({ type: [AcceptedPolicyItemDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => AcceptedPolicyItemDto)
+  acceptedPolicies?: AcceptedPolicyItemDto[];
+
+  @ApiPropertyOptional({ type: [AcceptedPolicyItemDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => AcceptedPolicyItemDto)
+  policyConsents?: AcceptedPolicyItemDto[];
+
+  @ApiPropertyOptional({ example: 'consent-1734080000000' })
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
 }
 
 export class UpdateLocationDto {

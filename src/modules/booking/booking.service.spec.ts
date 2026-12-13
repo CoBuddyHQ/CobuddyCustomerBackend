@@ -528,3 +528,56 @@ describe('BookingService Admin sync payload city resolution', () => {
     );
   });
 });
+
+describe('BookingService quote drift and slot recheck', () => {
+  it('throws 409 PRICE_CHANGED when companion rate changes between quote and submit', async () => {
+    const prisma = {
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: { create: jest.fn() },
+    };
+    const companionClient = {
+      invalidateCompanionDetailCache: jest.fn(),
+      getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 900 }),
+    };
+    const service = new BookingService(prisma as any, companionClient as any);
+
+    await expect(
+      service.createBooking('customer-1', {
+        companionId: 'companion-1',
+        activityId: 'INT-1',
+        activityName: 'Coffee Meetup',
+        venueName: 'Third Wave Coffee',
+        date: '2027-01-20T00:00:00.000Z',
+        time: '10:00 AM',
+        timeZone: 'UTC',
+        scheduledStart: '2027-01-20T10:00:00.000Z',
+        durationHours: 1,
+        safetyAcknowledged: true,
+        quotedHourlyRate: 600,
+        quotedTotalAmount: 798,
+      } as any),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(companionClient.invalidateCompanionDetailCache).toHaveBeenCalledWith('companion-1');
+    expect(prisma.customerBooking.create).not.toHaveBeenCalled();
+  });
+
+  it('supports quoting companion category slugs directly without 400 fallback failure', async () => {
+    const companionClient = {
+      getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 600 }),
+    };
+    const service = new BookingService({} as any, companionClient as any);
+    await expect(
+      service.getBookingQuote({
+        companionId: 'companion-qa',
+        activityId: 'bookstore',
+        durationHours: 1,
+      }),
+    ).resolves.toMatchObject({
+      currency: 'INR',
+      baseRate: 600,
+      baseTotal: 600,
+    });
+  });
+});

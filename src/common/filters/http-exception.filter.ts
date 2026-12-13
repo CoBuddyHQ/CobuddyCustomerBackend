@@ -7,6 +7,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { Request, Response } from 'express';
+import { resolveRequestId } from '../utils/request-id.util';
 
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
@@ -16,8 +17,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+    const requestId = resolveRequestId(request as any, response);
     const { method } = request;
-    const requestPath = request.path || request.url.split('?')[0];
+    const requestPath = request.path || (request.url || '').split('?')[0];
 
     const status =
       exception instanceof HttpException
@@ -35,9 +37,9 @@ export class HttpExceptionFilter implements ExceptionFilter {
         : { message };
 
     if (status >= 500) {
-      this.logger.error(`[HTTP ERROR ${status}] ${method} ${requestPath}`);
+      this.logger.error(`[HTTP ERROR ${status}] [${requestId}] ${method} ${requestPath}`);
     } else {
-      this.logger.warn(`[HTTP WARN ${status}] ${method} ${requestPath}`);
+      this.logger.warn(`[HTTP WARN ${status}] [${requestId}] ${method} ${requestPath}`);
     }
 
     if (response.headersSent) {
@@ -49,6 +51,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       statusCode: status,
       timestamp: new Date().toISOString(),
       path: requestPath,
+      requestId,
       ...(status >= 500
         ? { message: 'Internal server error' }
         : typeof errorBody === 'object'

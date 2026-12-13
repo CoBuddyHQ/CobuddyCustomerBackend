@@ -26,6 +26,19 @@ import { ACTIVITY_MULTIPLIERS } from '../../common/constants/activity-catalog';
 const PLATFORM_FEE_PERCENT = 0.15; // 15% matching adminValues.commission.platformFeePercentage
 const TAX_PERCENT = 0.18; // 18% GST matching adminValues.commission.taxPercentage
 
+const CATEGORY_MULTIPLIERS: Record<string, number> = {
+  cafe_conversation: 1.0,
+  city_walk: 1.2,
+  art_culture: 1.2,
+  food_experience: 1.0,
+  shopping_assistance: 1.0,
+  events: 1.5,
+  business_networking: 1.2,
+  bookstore: 1.0,
+  wellness_walk: 1.0,
+  movies: 1.0,
+};
+
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name);
@@ -59,7 +72,9 @@ export class BookingService {
       throw new BadRequestException('Duration must be between 1 and 8 hours.');
     }
     const normalizedAct = (activityId || '').trim();
-    const staticMultiplier = ACTIVITY_MULTIPLIERS[normalizedAct];
+    const staticMultiplier =
+      ACTIVITY_MULTIPLIERS[normalizedAct] ??
+      CATEGORY_MULTIPLIERS[normalizedAct.toLowerCase()];
     let bundle: any = null;
     let multiplier = staticMultiplier;
 
@@ -345,11 +360,24 @@ export class BookingService {
     }
     const actId = dto.activityId;
     const durationHours = Number(dto.durationHours);
+    this.companionClient?.invalidateCompanionDetailCache?.(dto.companionId);
     const pricing = await this.calculateAuthoritativePricing(
       dto.companionId,
       actId,
       durationHours,
     );
+    if (
+      (dto.quotedTotalAmount !== undefined &&
+        Math.round(pricing.totalAmount) !== Math.round(Number(dto.quotedTotalAmount))) ||
+      (dto.quotedHourlyRate !== undefined &&
+        Math.round(pricing.baseRate) !== Math.round(Number(dto.quotedHourlyRate)))
+    ) {
+      throw new ConflictException({
+        message: `Companion price updated to ₹${Math.round(pricing.baseRate).toLocaleString('en-IN')}/hr (total ₹${Math.round(pricing.totalAmount).toLocaleString('en-IN')}). Please review the updated quote before confirming.`,
+        code: 'PRICE_CHANGED',
+        latestQuote: pricing,
+      });
+    }
     const {
       multiplier,
       baseRate,
@@ -412,10 +440,11 @@ export class BookingService {
       }
     }
 
-    // Double-booking conflict check — return 409 Conflict if companion already booked for overlapping active session
+    // Double-booking conflict check — return 409 Conflict if companion already booked or scheduled unavailable
+    const proposedEnd = new Date(startDate.getTime() + durationHours * 60 * 60 * 1000);
     const enforceConflictCheck =
       liveBundle?.systemConfig?.booking?.overlappingSessionConflictDetection !== false;
-    const conflictingActiveSession = enforceConflictCheck
+    const exactConflict = enforceConflictCheck
       ? await this.prisma.customerBooking.findFirst({
           where: {
             companionId: dto.companionId,
@@ -423,13 +452,64 @@ export class BookingService {
             time: timeStr,
             status: { in: ['accepted', 'confirmed', 'in_progress'] },
           },
+          select: { id: true },
         })
       : null;
 
-    if (conflictingActiveSession) {
+    let hasOverlapConflict = Boolean(exactConflict);
+    if (!hasOverlapConflict && enforceConflictCheck && this.prisma.customerBooking.findMany) {
+      const candidateActive = await this.prisma.customerBooking.findMany({
+        where: {
+          companionId: dto.companionId,
+          status: { in: ['accepted', 'confirmed', 'in_progress'] },
+          date: {
+            gte: new Date(startDate.getTime() - 10 * 60 * 60 * 1000),
+            lt: proposedEnd,
+          },
+        },
+        select: { id: true, date: true, durationHours: true },
+      });
+      hasOverlapConflict = candidateActive.some((b: any) => {
+        const bStart = new Date(b.date).getTime();
+        const bEnd = bStart + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
+        return bStart < proposedEnd.getTime() && bEnd > startDate.getTime();
+      });
+    }
+
+    if (hasOverlapConflict) {
       throw new ConflictException(
         'Companion already has a confirmed session during this time window (409 Conflict)',
       );
+    }
+
+    // Recheck live companion availability schedule & vacation/overrides before creating booking
+    if (this.companionClient?.getCompanionAvailability) {
+      const availRes = await this.companionClient
+        .getCompanionAvailability(dto.companionId, {
+          startDate: dto.date,
+          days: 1,
+          durationHours,
+        })
+        .catch(() => null);
+      const dayEntry = Array.isArray(availRes?.days) ? availRes.days[0] : null;
+      if (dayEntry) {
+        if (['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'].includes(dayEntry.status)) {
+          throw new ConflictException(
+            dayEntry.reason || 'Selected time slot is no longer available.',
+          );
+        }
+        const matchedSlot = Array.isArray(dayEntry.slots)
+          ? dayEntry.slots.find(
+              (s: any) =>
+                String(s.time || '').trim().toUpperCase() === timeStr.trim().toUpperCase(),
+            )
+          : null;
+        if (Array.isArray(dayEntry.slots) && dayEntry.slots.length > 0 && (!matchedSlot || !matchedSlot.available)) {
+          throw new ConflictException(
+            matchedSlot?.reason || 'Selected time slot is no longer available.',
+          );
+        }
+      }
     }
 
     // Idempotency / Double-tap check — if duplicate pending/confirmed booking exists, return it

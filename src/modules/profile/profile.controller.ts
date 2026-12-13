@@ -5,6 +5,7 @@ import {
   Post,
   Delete,
   Body,
+  Req,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -14,6 +15,7 @@ import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { randomUUID } from 'crypto';
 import { validateUpload } from '../../common/utils/upload-content.util';
+import { resolveRequestId } from '../../common/utils/request-id.util';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
@@ -39,16 +41,44 @@ export class ProfileController {
     return this.profileService.updateProfile(customer.id, dto);
   }
 
+  @Get('legal-consent')
+  @ApiOperation({ summary: 'Get persisted Customer legal & safety consent status' })
+  getLegalConsentStatus(@CurrentCustomer() customer: any) {
+    return this.profileService.getLegalConsentStatus(customer.id);
+  }
+
+  @Get('consent')
+  @ApiOperation({ summary: 'Get persisted Customer legal & safety consent status (alias)' })
+  getConsentStatus(@CurrentCustomer() customer: any) {
+    return this.profileService.getLegalConsentStatus(customer.id);
+  }
+
   @Post('legal-consent')
   @ApiOperation({ summary: 'Submit Safety Agreement & Legal Consent' })
-  submitLegalConsent(@CurrentCustomer() customer: any, @Body() dto: SubmitLegalConsentDto) {
-    return this.profileService.submitLegalConsent(customer.id, dto);
+  submitLegalConsent(
+    @CurrentCustomer() customer: any,
+    @Body() dto: SubmitLegalConsentDto,
+    @Req() req: any,
+  ) {
+    return this.profileService.submitLegalConsent(customer.id, dto, {
+      ipAddress: req?.ip || req?.headers?.['x-forwarded-for'],
+      userAgent: req?.headers?.['user-agent'],
+      requestId: resolveRequestId(req),
+    });
   }
 
   @Post('consent')
   @ApiOperation({ summary: 'Submit Safety Agreement & Legal Consent (alias)' })
-  submitConsent(@CurrentCustomer() customer: any, @Body() dto: SubmitLegalConsentDto) {
-    return this.profileService.submitLegalConsent(customer.id, dto);
+  submitConsent(
+    @CurrentCustomer() customer: any,
+    @Body() dto: SubmitLegalConsentDto,
+    @Req() req: any,
+  ) {
+    return this.profileService.submitLegalConsent(customer.id, dto, {
+      ipAddress: req?.ip || req?.headers?.['x-forwarded-for'],
+      userAgent: req?.headers?.['user-agent'],
+      requestId: resolveRequestId(req),
+    });
   }
 
   @Get('onboarding-progress')

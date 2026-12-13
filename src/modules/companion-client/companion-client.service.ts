@@ -59,6 +59,15 @@ export class CompanionClientService {
     this.companionDetailCache.clear();
   }
 
+  invalidateCompanionDetailCache(companionId?: string) {
+    if (companionId) {
+      this.companionDetailCache.delete(companionId);
+    } else {
+      this.companionDetailCache.clear();
+    }
+    this.companionsCache.clear();
+  }
+
   // ── GET /api/v1/internal/companions ─────────────────────────────────────────
   async getCompanions(filter?: Record<string, any>) {
     const cacheKey = JSON.stringify(filter || {});
@@ -139,13 +148,56 @@ export class CompanionClientService {
       if (
         err instanceof NotFoundException ||
         err instanceof ServiceUnavailableException
-      )
+      ) {
         throw err;
+      }
       this.logger.warn(
         `[CompanionClient] [${correlationId}] Error fetching companion ${companionId}: ${err.message}`,
       );
       throw new ServiceUnavailableException(
         'Companion profile service is unavailable.',
+      );
+    }
+  }
+
+  // ── GET /api/v1/internal/companions/:id/availability ────────────────────────
+  async getCompanionAvailability(
+    companionId: string,
+    query?: { startDate?: string; days?: number; durationHours?: number },
+  ) {
+    const correlationId = crypto.randomUUID();
+    const url = new URL(
+      `${this.companionApiUrl}/api/v1/internal/companions/${encodeURIComponent(companionId)}/availability`,
+    );
+    if (query?.startDate) url.searchParams.set('startDate', query.startDate);
+    if (query?.days) url.searchParams.set('days', String(query.days));
+    if (query?.durationHours) url.searchParams.set('durationHours', String(query.durationHours));
+
+    try {
+      const res = await fetch(url.toString(), {
+        headers: this.getHeaders(correlationId),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.status === 404) {
+        throw new NotFoundException(`Companion ${companionId} not found`);
+      }
+      if (!res.ok) {
+        throw new Error(`Companion availability responded with status ${res.status}`);
+      }
+      const json: any = await res.json();
+      return json?.data !== undefined ? json.data : json;
+    } catch (err: any) {
+      if (
+        err instanceof NotFoundException ||
+        err instanceof ServiceUnavailableException
+      ) {
+        throw err;
+      }
+      this.logger.warn(
+        `[CompanionClient] [${correlationId}] Error fetching availability for ${companionId}: ${err.message}`,
+      );
+      throw new ServiceUnavailableException(
+        'Companion availability service is unavailable.',
       );
     }
   }
@@ -724,6 +776,57 @@ export class CompanionClientService {
         `[CompanionClient] [${correlationId}] Dispute sync to Admin error: ${err.message}`,
       );
       return false;
+    }
+  }
+
+  // ── POST /api/internal/legal-consents/sync (Admin Backend) ─────────────────
+  async syncLegalConsentToAdmin(
+    payload: {
+      userId: string;
+      userType: 'CUSTOMER';
+      userName?: string;
+      userPhone?: string;
+      policies: Array<{ policyId?: string; docKey?: string; version?: string }>;
+      acceptedAt: string;
+      ipAddress?: string;
+      userAgent?: string;
+      requestId?: string;
+      idempotencyKey?: string;
+    },
+  ) {
+    if (!this.adminApiUrl || !this.internalSecret) {
+      throw new ServiceUnavailableException('Admin legal audit integration is not configured.');
+    }
+    const correlationId = payload.requestId || crypto.randomUUID();
+    const endpoint = `${this.adminApiUrl}/api/internal/legal-consents/sync`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify({ ...payload, requestId: correlationId }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (res.status === 409) {
+        const body: any = await res.json().catch(() => ({}));
+        throw new ConflictException(
+          body?.message || 'Published policy version has changed. Please review and accept the latest policies.',
+        );
+      }
+      if (!res.ok) {
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Legal consent sync to Admin returned ${res.status}`,
+        );
+        throw new ServiceUnavailableException('Admin legal audit trail did not confirm consent.');
+      }
+      return await res.json().catch(() => ({ success: true }));
+    } catch (err: any) {
+      if (err instanceof ConflictException || err instanceof ServiceUnavailableException) {
+        throw err;
+      }
+      this.logger.warn(
+        `[CompanionClient] [${correlationId}] Legal consent sync to Admin error: ${err?.message || err}`,
+      );
+      throw new ServiceUnavailableException('Admin legal audit trail is unavailable.');
     }
   }
 

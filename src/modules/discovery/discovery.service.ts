@@ -98,7 +98,11 @@ export class DiscoveryService {
     return list;
   }
 
-  async getCompanionDetail(companionId: string, customerId?: string) {
+  async getCompanionDetail(
+    companionId: string,
+    customerId?: string,
+    bypassCache = false,
+  ) {
     if (customerId) {
       const isBlocked = await this.prisma.customerBlock.findFirst({
         where: { blockerId: customerId, blockedId: companionId },
@@ -106,6 +110,9 @@ export class DiscoveryService {
       if (isBlocked) {
         throw new NotFoundException('Companion profile is unavailable.');
       }
+    }
+    if (bypassCache) {
+      this.companionClient?.invalidateCompanionDetailCache?.(companionId);
     }
     const profile = await this.fetchCompanionDetailFromService(companionId);
 
@@ -151,21 +158,107 @@ export class DiscoveryService {
               ? profile.reviews.average
               : avg,
           count: Math.max(profile.reviews?.count || 0, combinedItems.length),
-          categories: profile.reviews?.categories || {
-            punctuality: 5.0,
-            communication: 5.0,
-            behavior: 4.9,
-          },
+          categories: profile.reviews?.categories ?? null,
           items: combinedItems,
         };
         profile.rating = profile.reviews.average;
         profile.totalReviews = profile.reviews.count;
+      } else if (profile.reviews && (profile.reviews.count || 0) === 0) {
+        profile.reviews = {
+          ...profile.reviews,
+          average: 0,
+          categories: null,
+        };
       }
     } catch {
       // Safe fallback to profile
     }
 
     return profile;
+  }
+
+  async getCompanionAvailability(
+    companionId: string,
+    customerId?: string,
+    query?: { startDate?: string; days?: number; durationHours?: number },
+  ) {
+    if (customerId) {
+      const isBlocked = await this.prisma.customerBlock?.findFirst?.({
+        where: { blockerId: customerId, blockedId: companionId },
+      });
+      if (isBlocked) {
+        throw new NotFoundException('Companion availability is unavailable.');
+      }
+    }
+
+    const upstream = await this.companionClient.getCompanionAvailability(
+      companionId,
+      query,
+    );
+    if (!upstream || !Array.isArray(upstream.days) || !this.prisma.customerBooking?.findMany) {
+      return upstream;
+    }
+
+    const durationMinutes = Math.min(
+      Math.max(Math.round((Number(query?.durationHours) || 1) * 60), 60),
+      8 * 60,
+    );
+    const firstDate = upstream.days[0]?.date;
+    const lastDate = upstream.days[upstream.days.length - 1]?.date;
+    if (!firstDate || !lastDate) return upstream;
+
+    const windowStart = new Date(`${firstDate}T00:00:00.000Z`);
+    const windowEnd = new Date(new Date(`${lastDate}T23:59:59.999Z`).getTime() + 24 * 60 * 60 * 1000);
+    const blockingCustomerBookings = await this.prisma.customerBooking
+      .findMany({
+        where: {
+          companionId,
+          status: { in: ['pending', 'counter_proposed', 'accepted', 'confirmed', 'in_progress'] },
+          date: { gte: new Date(windowStart.getTime() - 12 * 60 * 60 * 1000), lte: windowEnd },
+        },
+        select: { id: true, date: true, durationHours: true },
+      })
+      .catch(() => []);
+
+    if (!blockingCustomerBookings.length) {
+      return upstream;
+    }
+
+    const bookingWindows = blockingCustomerBookings.map((b: any) => {
+      const startMs = new Date(b.date).getTime();
+      const endMs = startMs + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
+      return { startMs, endMs };
+    });
+
+    const days = upstream.days.map((day: any) => {
+      if (!Array.isArray(day.slots) || day.slots.length === 0) return day;
+      const slots = day.slots.map((slot: any) => {
+        if (!slot.available || !slot.isoStart) return slot;
+        const slotStartMs = Date.parse(slot.isoStart);
+        if (!Number.isFinite(slotStartMs)) return slot;
+        const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
+        const overlaps = bookingWindows.some(
+          (w) => w.startMs < slotEndMs && w.endMs > slotStartMs,
+        );
+        return overlaps
+          ? { ...slot, available: false, reason: 'Already booked' }
+          : slot;
+      });
+      const anyOpen = slots.some((s: any) => s.available);
+      return {
+        ...day,
+        status: !anyOpen && (day.status === 'available' || day.status === 'unscheduled_default')
+          ? 'no_slots'
+          : day.status,
+        reason: !anyOpen && !day.reason ? 'All slots on this date are booked or past.' : day.reason,
+        slots,
+      };
+    });
+
+    return {
+      ...upstream,
+      days,
+    };
   }
 
   async getFavorites(customerId: string) {
@@ -182,6 +275,9 @@ export class DiscoveryService {
   }
 
   async addFavorite(customerId: string, companionId: string) {
+    if (this.companionClient && typeof (this.companionClient as any).getCompanionById === 'function') {
+      await this.getCompanionDetail(companionId, customerId);
+    }
     await this.prisma.customerFavorite.upsert({
       where: { customerId_companionId: { customerId, companionId } },
       create: { customerId, companionId },

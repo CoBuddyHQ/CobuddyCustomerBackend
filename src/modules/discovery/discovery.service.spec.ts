@@ -86,3 +86,67 @@ describe('DiscoveryService campaign audience', () => {
     expect(companionClient.getCampaigns).toHaveBeenLastCalledWith(undefined);
   });
 });
+
+describe('DiscoveryService companion detail & availability', () => {
+  it('bypasses cache on explicit refresh and never fabricates zero-review averages', async () => {
+    const prisma = {
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerReview: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const companionClient = {
+      invalidateCompanionDetailCache: jest.fn(),
+      getCompanionById: jest.fn().mockResolvedValue({
+        id: 'comp-shyam',
+        hourlyRate: 799,
+        reviews: { average: 5, count: 0, categories: { punctuality: 5 }, items: [] },
+      }),
+    };
+    const service = new DiscoveryService(prisma as never, companionClient as never);
+    const detail = await service.getCompanionDetail('comp-shyam', 'cust-1', true);
+
+    expect(companionClient.invalidateCompanionDetailCache).toHaveBeenCalledWith('comp-shyam');
+    expect(detail.reviews.average).toBe(0);
+    expect(detail.reviews.categories).toBeNull();
+  });
+
+  it('marks companion slots as unavailable when customer bookings already occupy the slot', async () => {
+    const prisma = {
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'cb-1',
+            date: new Date('2026-12-19T04:30:00.000Z'), // 10:00 AM IST
+            durationHours: 1,
+          },
+        ]),
+      },
+    };
+    const companionClient = {
+      getCompanionAvailability: jest.fn().mockResolvedValue({
+        companionId: 'comp-shyam',
+        timeZone: 'Asia/Kolkata',
+        days: [
+          {
+            date: '2026-12-19',
+            dayName: 'Sat',
+            status: 'available',
+            slots: [
+              { time: '10:00 AM', isoStart: '2026-12-19T04:30:00.000Z', available: true },
+              { time: '11:00 AM', isoStart: '2026-12-19T05:30:00.000Z', available: true },
+            ],
+          },
+        ],
+      }),
+    };
+    const service = new DiscoveryService(prisma as never, companionClient as never);
+    const avail = await service.getCompanionAvailability('comp-shyam', 'cust-1', {
+      startDate: '2026-12-19',
+      days: 1,
+      durationHours: 1,
+    });
+
+    expect(avail.days[0].slots[0]).toMatchObject({ time: '10:00 AM', available: false, reason: 'Already booked' });
+    expect(avail.days[0].slots[1]).toMatchObject({ time: '11:00 AM', available: true });
+  });
+});
