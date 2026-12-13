@@ -46,6 +46,9 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    concurrency:
+      group: azure-webapp-cobuddy-customer-api-avinash-production
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
