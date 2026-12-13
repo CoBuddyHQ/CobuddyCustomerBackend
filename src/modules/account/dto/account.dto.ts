@@ -48,4 +48,10 @@ export class ReactivationRequestDto {
   @IsOptional() @IsString() phone?: string;
   @IsOptional() @IsString() email?: string;
   @IsOptional() @IsString() reason?: string;
+  @IsOptional() @IsString() details?: string;
+  @IsOptional() @IsString() appealToken?: string;
+}
+
+export class AcknowledgeViolationDto {
+  @IsString() violationId: string;
 }

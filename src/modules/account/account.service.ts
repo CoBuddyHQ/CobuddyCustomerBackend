@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   UnauthorizedException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -240,11 +241,208 @@ export class AccountService {
     return { success: true, message: 'Language preferences updated' };
   }
 
-  async submitReactivationRequest(data: { phone?: string; email?: string; reason?: string }) {
-    void data;
-    throw new ServiceUnavailableException(
-      'Reactivation review is not connected. No request was recorded.',
-    );
+  async getAccountStatus(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: {
+        id: true,
+        phone: true,
+        accountStatus: true,
+        kycStatus: true,
+        isOnboardingComplete: true,
+      },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+
+    const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    let moderationState: any = null;
+    if (adminUrl && secret && typeof fetch === 'function') {
+      try {
+        const res = await fetch(
+          `${adminUrl}/api/internal/moderation/account-state/CUSTOMER/${encodeURIComponent(customerId)}`,
+          {
+            headers: { 'x-internal-service-key': secret },
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+        if (res.ok) moderationState = await res.json();
+      } catch {
+        moderationState = null;
+      }
+    }
+
+    const latestPolicyNotif = this.prisma.customerNotification?.findFirst
+      ? await this.prisma.customerNotification
+          .findFirst({
+            where: {
+              customerId,
+              OR: [
+                { category: 'policy' },
+                { route: 'PolicyViolationNoticeScreen' },
+                { route: 'AccountSuspendedScreen' },
+              ],
+            },
+            orderBy: { createdAt: 'desc' },
+          })
+          .catch(() => null)
+      : null;
+
+    const effectiveStatus = customer.accountStatus;
+
+    const policyViolation = moderationState?.policyViolation
+      ? moderationState.policyViolation
+      : latestPolicyNotif &&
+          (latestPolicyNotif.category === 'policy' ||
+            latestPolicyNotif.route === 'PolicyViolationNoticeScreen')
+        ? {
+            id: latestPolicyNotif.id,
+            referenceCode: `POL-${latestPolicyNotif.id.slice(0, 8).toUpperCase()}`,
+            category: latestPolicyNotif.title || 'Policy Notice',
+            description: latestPolicyNotif.description,
+            issuedAt: latestPolicyNotif.createdAt?.toISOString?.() || new Date().toISOString(),
+            acknowledged: Boolean(latestPolicyNotif.isRead),
+          }
+        : null;
+
+    return {
+      accountStatus: effectiveStatus,
+      kycStatus: customer.kycStatus,
+      reason:
+        moderationState?.activeBan?.reason ||
+        (effectiveStatus === 'suspended' ? latestPolicyNotif?.description : null) ||
+        null,
+      reviewStatus: moderationState?.latestAppeal?.status || null,
+      appealEligible: effectiveStatus === 'suspended' || effectiveStatus === 'deactivated',
+      latestAppeal: moderationState?.latestAppeal || null,
+      policyViolation,
+    };
+  }
+
+  async acknowledgePolicyViolation(customerId: string, violationId: string) {
+    if (!violationId?.trim()) {
+      throw new BadRequestException('Violation notice ID is required.');
+    }
+    const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    let adminResult: any = null;
+    if (adminUrl && secret && typeof fetch === 'function') {
+      try {
+        const res = await fetch(`${adminUrl}/api/internal/moderation/violations/acknowledge`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-internal-service-key': secret,
+          },
+          body: JSON.stringify({
+            userId: customerId,
+            userType: 'CUSTOMER',
+            violationId,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) adminResult = await res.json();
+      } catch {
+        adminResult = null;
+      }
+    }
+
+    if (this.prisma.customerNotification?.updateMany) {
+      await this.prisma.customerNotification
+        .updateMany({
+          where: { id: violationId, customerId },
+          data: { isRead: true },
+        })
+        .catch(() => {});
+    }
+
+    return {
+      success: true,
+      violationId,
+      acknowledgedAt: adminResult?.acknowledgedAt || new Date().toISOString(),
+    };
+  }
+
+  async submitReactivationRequest(data: {
+    customerId?: string;
+    phone?: string;
+    email?: string;
+    reason?: string;
+    details?: string;
+  }) {
+    const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminUrl || !secret || !data.customerId || typeof fetch !== 'function') {
+      throw new ServiceUnavailableException(
+        'Reactivation review is not connected. No request was recorded.',
+      );
+    }
+
+    const reason = String(data.reason || '').trim();
+    if (reason.length < 5) {
+      throw new BadRequestException('Please provide a clear reason (at least 5 characters) for your request.');
+    }
+
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: data.customerId },
+      select: { id: true, phone: true, accountStatus: true },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+    if (customer.accountStatus === 'active') {
+      throw new BadRequestException('Your account is already active and does not require reactivation.');
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(`${adminUrl}/api/internal/moderation/appeals`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': secret,
+        },
+        body: JSON.stringify({
+          userId: customer.id,
+          userType: 'CUSTOMER',
+          reason,
+          details: data.details,
+          phone: customer.phone || data.phone,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch {
+      throw new ServiceUnavailableException(
+        'Reactivation review is temporarily unavailable. No request was recorded.',
+      );
+    }
+
+    const payload = await response.json().catch(() => ({}));
+    if (response.status === 409) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'APPEAL_ALREADY_PENDING',
+        message: payload?.message || 'An appeal or reactivation request is already pending review.',
+        appealId: payload?.appealId,
+        referenceCode: payload?.referenceCode,
+        status: payload?.status || 'OPEN',
+      });
+    }
+    if (!response.ok) {
+      if (response.status >= 400 && response.status < 500) {
+        throw new BadRequestException(payload?.message || 'Reactivation request was rejected.');
+      }
+      throw new ServiceUnavailableException(
+        'Reactivation review is temporarily unavailable. No request was recorded.',
+      );
+    }
+
+    return {
+      success: true,
+      appealId: payload?.appealId,
+      referenceCode: payload?.referenceCode,
+      status: payload?.status || 'OPEN',
+      createdAt: payload?.createdAt || new Date().toISOString(),
+      message: payload?.message || 'Your reactivation request has been submitted for Trust & Safety review.',
+    };
   }
 
   // ── CHANGE MOBILE NUMBER (2-STEP OTP VERIFICATION) ────────────────────────

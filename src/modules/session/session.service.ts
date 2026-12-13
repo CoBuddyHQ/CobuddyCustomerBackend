@@ -9,7 +9,9 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
+import { BookingService } from '../booking/booking.service';
 import { UpdateCustomerSessionLocationDto } from './dto/session-location.dto';
+import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 
 @Injectable()
 export class SessionService {
@@ -18,13 +20,22 @@ export class SessionService {
   constructor(
     private prisma: PrismaService,
     @Optional() private companionClient?: CompanionClientService,
+    @Optional() private bookingService?: BookingService,
   ) {}
 
   // Maps raw session to the frontend Session interface
   private toSessionResponse(session: any) {
+    const publicBookingRef = resolvePublicBookingRef(session.booking?.bookingRef);
+    const sanitizedBooking = session.booking
+      ? {
+          ...session.booking,
+          bookingRef: publicBookingRef,
+        }
+      : null;
     return {
       id: session.id,
       bookingId: session.bookingId,
+      bookingRef: publicBookingRef,
       companionId: session.companionId,
       customerId: session.customerId,
       status: session.status,
@@ -37,7 +48,7 @@ export class SessionService {
       tipAmount: session.tipAmount ?? 0,
       companionName: session.booking?.companionName || 'Companion',
       createdAt: session.createdAt?.toISOString(),
-      booking: session.booking ?? null,
+      booking: sanitizedBooking,
     };
   }
 
@@ -70,6 +81,63 @@ export class SessionService {
     });
     if (!session) throw new NotFoundException('Session not found');
     return this.toSessionResponse(session);
+  }
+
+  private async syncSessionTransitionToAdmin(
+    bookingRecord: any,
+    sessionRecord: any,
+    status: 'in_progress' | 'completed',
+    options: {
+      companionSessionId?: string;
+      actualStartTime?: string;
+      actualEndTime?: string;
+      eventTimestamp: string;
+      actorType: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+      actorId: string;
+      endedByActorType?: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+      endedByActorId?: string;
+    },
+  ) {
+    if (!this.companionClient?.syncBookingToAdmin || !bookingRecord?.id) return;
+    if (this.bookingService?.buildAdminBookingSyncPayload) {
+      const fullPayload = await this.bookingService.buildAdminBookingSyncPayload(
+        { ...bookingRecord, sessions: sessionRecord ? [sessionRecord] : undefined },
+        status,
+        {
+          sessionId: options.companionSessionId || sessionRecord?.id,
+          customerSessionId: sessionRecord?.id,
+          companionSessionId: options.companionSessionId,
+          actualStartTime: options.actualStartTime,
+          actualEndTime: options.actualEndTime,
+          eventTimestamp: options.eventTimestamp,
+          actorType: options.actorType,
+          actorId: options.actorId,
+          endedByActorType: options.endedByActorType,
+          endedByActorId: options.endedByActorId,
+        },
+      );
+      await this.companionClient.syncBookingToAdmin(fullPayload);
+      return;
+    }
+
+    await this.companionClient.syncBookingToAdmin({
+      bookingId: bookingRecord.id,
+      ...(bookingRecord.bookingRef ? { bookingRef: bookingRecord.bookingRef } : {}),
+      sessionId: options.companionSessionId || sessionRecord?.id,
+      ...(sessionRecord?.id ? { customerSessionId: sessionRecord.id } : {}),
+      ...(options.companionSessionId ? { companionSessionId: options.companionSessionId } : {}),
+      customerId: bookingRecord.customerId,
+      ...(bookingRecord.companionId ? { companionId: bookingRecord.companionId } : {}),
+      ...(bookingRecord.companionName ? { companionName: bookingRecord.companionName } : {}),
+      status,
+      ...(options.actualStartTime ? { actualStartTime: options.actualStartTime } : {}),
+      ...(options.actualEndTime ? { actualEndTime: options.actualEndTime } : {}),
+      eventTimestamp: options.eventTimestamp,
+      actorType: options.actorType,
+      actorId: options.actorId,
+      ...(options.endedByActorType ? { endedByActorType: options.endedByActorType } : {}),
+      ...(options.endedByActorId ? { endedByActorId: options.endedByActorId } : {}),
+    });
   }
 
   async checkIn(customerId: string, bookingId: string) {
@@ -112,6 +180,14 @@ export class SessionService {
       });
       return updated;
     });
+
+    const startIso = (session.checkInTime || new Date()).toISOString();
+    this.syncSessionTransitionToAdmin(session.booking || booking, session, 'in_progress', {
+      actualStartTime: startIso,
+      eventTimestamp: startIso,
+      actorType: 'CUSTOMER',
+      actorId: customerId,
+    }).catch(() => {});
 
     return this.toSessionResponse(session);
   }
@@ -265,13 +341,19 @@ export class SessionService {
       return updatedSession;
     });
 
-    if (this.companionClient?.syncBookingToAdmin && session.bookingId) {
-      this.companionClient
-        .syncBookingToAdmin({
-          bookingId: session.bookingId,
-          status: 'completed',
-        })
-        .catch(() => {});
+    if (session.bookingId) {
+      const endedIso = completedAt.toISOString();
+      const startedIso = updated.checkInTime?.toISOString?.();
+      this.syncSessionTransitionToAdmin(updated.booking || session.booking, updated, 'completed', {
+        companionSessionId: confirmation.session?.id,
+        actualStartTime: startedIso,
+        actualEndTime: endedIso,
+        eventTimestamp: endedIso,
+        actorType: 'CUSTOMER',
+        actorId: customerId,
+        endedByActorType: 'CUSTOMER',
+        endedByActorId: customerId,
+      }).catch(() => {});
     }
     this.notifyAdminLocationStop(session.bookingId || session.id, customerId, 'session_completed').catch(() => {});
 
@@ -431,7 +513,7 @@ export class SessionService {
     return {
       passCode: session.passCode,
       status: session.status,
-      bookingRef: session.booking?.bookingRef,
+      bookingRef: resolvePublicBookingRef(session.booking?.bookingRef),
       companionName: session.booking?.companionName,
       venueName: session.booking?.venueName,
       scheduledTime: session.booking?.time,

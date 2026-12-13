@@ -580,4 +580,25 @@ describe('BookingService quote drift and slot recheck', () => {
       baseTotal: 600,
     });
   });
+
+  it('supports quoting human-readable activity titles like Bookstores & Co-Study', async () => {
+    const companionClient = {
+      getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 900 }),
+    };
+    const service = new BookingService({} as any, companionClient as any);
+    await expect(
+      service.getBookingQuote({
+        companionId: 'companion-qa',
+        activityId: 'Bookstores & Co-Study',
+        durationHours: 2,
+      }),
+    ).resolves.toMatchObject({
+      currency: 'INR',
+      baseRate: 900,
+      baseTotal: 1800,
+      platformFee: 270,
+      taxAmount: 324,
+      totalAmount: 2394,
+    });
+  });
 });

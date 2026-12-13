@@ -4,8 +4,10 @@ import {
   Get,
   Body,
   Param,
+  Query,
   UseGuards,
   Headers,
+  Header,
   Req,
   BadRequestException,
 } from '@nestjs/common';
@@ -69,6 +71,48 @@ export class PaymentController {
     @Param('orderId') orderId: string,
   ) {
     return this.paymentService.getOrderStatus(customer.id, orderId);
+  }
+
+  @Get('booking/:bookingId/latest-order')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Get latest payment order and status for a booking' })
+  getLatestBookingOrder(
+    @CurrentCustomer() customer: { id: string },
+    @Param('bookingId') bookingId: string,
+  ) {
+    return this.paymentService.getLatestBookingOrder(customer.id, bookingId);
+  }
+
+  @Post('order/:orderId/mark-failed')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Record failed Razorpay attempt before retry' })
+  markOrderFailed(
+    @CurrentCustomer() customer: { id: string },
+    @Param('orderId') orderId: string,
+  ) {
+    return this.paymentService.markOrderFailed(customer.id, orderId);
+  }
+
+  @Get('checkout/:orderId')
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  @ApiOperation({ summary: 'Render signed Razorpay Standard Checkout page' })
+  renderCheckout(
+    @Param('orderId') orderId: string,
+    @Query('token') token: string,
+  ) {
+    return this.paymentService.renderHostedCheckoutHtml(orderId, token || '');
+  }
+
+  @Post('checkout/:orderId/verify')
+  @ApiOperation({ summary: 'Verify Razorpay payment from hosted checkout session' })
+  verifyHostedCheckout(
+    @Param('orderId') orderId: string,
+    @Query('token') token: string,
+    @Body() body: VerifyPaymentDto,
+  ) {
+    return this.paymentService.verifyHostedCheckout(orderId, token || '', body);
   }
 
   @Post('add-money/create-order')
