@@ -1,6 +1,23 @@
 import { ReviewsService } from './reviews.service';
 
 describe('ReviewsService downstream sync retry', () => {
+  it.each([['P1001', 'P1001'], ['non-public detail', 'unknown']])(
+    'only logs a safe error classification for %s',
+    async (code, expected) => {
+      const error = Object.assign(new Error('private database message'), {
+        code,
+        name: 'non-public error name',
+      });
+      const prisma = { customerReview: { findMany: jest.fn().mockRejectedValue(error) } };
+      const service = new ReviewsService(prisma as any, {} as any);
+      const warn = jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+      await service.retryPendingReviewSyncs();
+      expect(warn.mock.calls).toEqual([[
+        `Could not process pending downstream review syncs (type=Error, prismaCode=${expected}).`,
+      ]]);
+    },
+  );
+
   it('records each successful sink independently and leaves failed sinks retryable', async () => {
     const review = {
       id: 'review-1',
