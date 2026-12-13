@@ -111,8 +111,17 @@ export class ReviewsService {
           this.logger.warn('A pending review sync attempt failed safely.');
         });
       }
-    } catch {
-      this.logger.warn('Could not process pending downstream review syncs.');
+    } catch (error) {
+      // Only log a recognised error class and code. Database messages can include credentials.
+      const prismaCode =
+        error && typeof error === 'object' && 'code' in error &&
+        typeof error.code === 'string' && /^P\d{4}$/.test(error.code)
+          ? error.code
+          : 'unknown';
+      const errorType = error instanceof Error ? 'Error' : typeof error;
+      this.logger.warn(
+        `Could not process pending downstream review syncs (type=${errorType}, prismaCode=${prismaCode}).`,
+      );
     }
   }
 
