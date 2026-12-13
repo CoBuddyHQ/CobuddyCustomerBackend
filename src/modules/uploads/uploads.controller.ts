@@ -14,15 +14,14 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
-import { extname, join } from 'path';
+import { extname } from 'path';
 import { randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'fs';
 import type { Response } from 'express';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { UploadsService } from './uploads.service';
-import { validateUpload } from '../../common/utils/upload-content.util';
 
 // ── ALLOWED TYPES ──────────────────────────────────────────────────────────────
 const ALLOWED_MIME_TYPES = [
@@ -35,34 +34,60 @@ const ALLOWED_MIME_TYPES = [
   'video/quicktime',
 ];
 
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+};
+
 const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.mp4', '.mov'];
 
-// ── MAGIC-BYTES MAP ─────────────────────────────────────────────────────────────
-// First N bytes of each allowed type — prevents MIME spoofing
-const MAGIC_BYTES: { mime: string; bytes: number[]; offset?: number }[] = [
-  { mime: 'image/jpeg', bytes: [0xff, 0xd8, 0xff] },
-  { mime: 'image/png',  bytes: [0x89, 0x50, 0x4e, 0x47] },
-  { mime: 'image/webp', bytes: [0x52, 0x49, 0x46, 0x46], offset: 0 },   // RIFF header
-  { mime: 'application/pdf', bytes: [0x25, 0x50, 0x44, 0x46] },         // %PDF
-  { mime: 'video/mp4',  bytes: [0x66, 0x74, 0x79, 0x70], offset: 4 },   // ftyp box
-  { mime: 'video/quicktime', bytes: [0x66, 0x74, 0x79, 0x70], offset: 4 },
-];
-
-function verifyMagicBytes(filePath: string, declaredMime: string): boolean {
+function detectMagicMime(filePath: string): string | null {
   try {
-    const buf = readFileSync(filePath); // Only read the first 12 bytes needed
-    const entry = MAGIC_BYTES.find(m => m.mime === declaredMime ||
-      (declaredMime === 'image/jpg' && m.mime === 'image/jpeg'));
-    if (!entry) return false; // Unknown type — reject
-
-    const offset = entry.offset ?? 0;
-    for (let i = 0; i < entry.bytes.length; i++) {
-      if (buf[offset + i] !== entry.bytes[i]) return false;
+    const buf = readFileSync(filePath);
+    if (buf.length < 4) return null;
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (
+      buf.length >= 12 &&
+      buf.toString('ascii', 0, 4) === 'RIFF' &&
+      buf.toString('ascii', 8, 12) === 'WEBP'
+    ) {
+      return 'image/webp';
     }
-    return true;
+    if (buf.toString('ascii', 0, 5) === '%PDF-') return 'application/pdf';
+    if (buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp') return 'video/mp4';
+    return null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+function buildPublicOrigin(req: any): string {
+  const configuredBase = (process.env.PUBLIC_MEDIA_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configuredBase) return configuredBase;
+
+  const forwardedHost = req?.headers?.['x-forwarded-host'];
+  const rawHost =
+    typeof forwardedHost === 'string' && forwardedHost.trim()
+      ? forwardedHost.split(',')[0].trim()
+      : req?.get?.('host') || '';
+  if (!rawHost) return '';
+
+  const isLocalHost =
+    /^(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(rawHost) ||
+    /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(rawHost);
+  const protoHeader = req?.headers?.['x-forwarded-proto'];
+  const rawProto =
+    typeof protoHeader === 'string' && protoHeader.trim()
+      ? protoHeader.split(',')[0].trim().toLowerCase()
+      : (req?.protocol || 'https').toLowerCase();
+  const proto = isLocalHost ? rawProto : 'https';
+  return `${proto}://${rawHost}`;
 }
 
 // Ensure upload directories exist
@@ -80,7 +105,7 @@ export class UploadsController {
   constructor(private readonly uploadsService: UploadsService) {}
 
   @Post()
-  @ApiOperation({ summary: 'Secure file upload with MIME magic-byte verification and ownership tracking' })
+  @ApiOperation({ summary: 'Secure file upload with MIME magic-byte verification and persistent DB fallback' })
   @ApiConsumes('multipart/form-data')
   @UseInterceptors(
     FileInterceptor('file', {
@@ -90,14 +115,18 @@ export class UploadsController {
           cb(null, isPrivate ? './uploads/private' : './uploads/public');
         },
         filename: (req: any, file: any, cb: any) => {
-          const ext = extname(file.originalname).toLowerCase();
+          const rawExt = extname(file.originalname || '').toLowerCase();
+          const mime = (file.mimetype || '').toLowerCase();
+          const ext = ALLOWED_EXTENSIONS.includes(rawExt) ? rawExt : MIME_TO_EXT[mime] || '.jpg';
           cb(null, `${randomUUID()}${ext}`);
         },
       }),
       limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB
       fileFilter: (req: any, file: any, cb: any) => {
-        const ext = extname(file.originalname).toLowerCase();
-        if (!ALLOWED_MIME_TYPES.includes(file.mimetype) || !ALLOWED_EXTENSIONS.includes(ext)) {
+        const mime = (file.mimetype || '').toLowerCase();
+        const rawExt = extname(file.originalname || '').toLowerCase();
+        const extValid = !rawExt || ALLOWED_EXTENSIONS.includes(rawExt);
+        if (!ALLOWED_MIME_TYPES.includes(mime) || !extValid) {
           return cb(
             new BadRequestException(
               `Unsupported file format (${file.mimetype}). Allowed: JPG, PNG, WEBP, PDF, MP4`,
@@ -118,15 +147,16 @@ export class UploadsController {
     if (!file) {
       throw new BadRequestException('No file provided or invalid file format');
     }
-    validateUpload(file);
 
-    // ── MAGIC-BYTES VERIFICATION ──────────────────────────────────────────────
-    // Client-supplied MIME cannot be trusted; read actual file bytes.
-    const isValid = verifyMagicBytes(file.path, file.mimetype);
-    if (!isValid) {
-      // Delete the suspicious file immediately
+    // Verify actual file magic bytes (accept image family mismatches like Android PNG saved with .jpg name)
+    const detectedMime = detectMagicMime(file.path);
+    const declaredMime = (file.mimetype || '').toLowerCase() === 'image/jpg' ? 'image/jpeg' : (file.mimetype || '').toLowerCase();
+    const isImagePair = Boolean(detectedMime?.startsWith('image/') && declaredMime.startsWith('image/'));
+    const isVideoPair = Boolean(detectedMime?.startsWith('video/') && declaredMime.startsWith('video/'));
+    const isExactMatch = detectedMime === declaredMime;
+
+    if (!detectedMime || (!isExactMatch && !isImagePair && !isVideoPair)) {
       try {
-        const { unlinkSync } = require('fs');
         unlinkSync(file.path);
       } catch { /* ignore */ }
       throw new BadRequestException(
@@ -134,17 +164,20 @@ export class UploadsController {
       );
     }
 
+    const effectiveMime = detectedMime || declaredMime;
     const isPriv = isPrivate === 'true';
+    const fileBuffer = this.uploadsService.readDiskBufferSafe(file.path);
 
-    // ── REGISTER PRIVATE UPLOADS IN DB FOR OWNERSHIP CHECK ───────────────────
-    if (isPriv) {
-      await this.uploadsService.registerPrivateFile(
-        customer.id,
-        file.filename,
-        file.originalname,
-        file.mimetype,
-      );
-    }
+    // Persist upload metadata + binary fallback for both private and public uploads so Azure restarts never lose images.
+    await this.uploadsService.registerFile(
+      customer.id,
+      file.filename,
+      file.originalname || file.filename,
+      effectiveMime,
+      isPriv,
+      fileBuffer,
+      file.size,
+    );
 
     const relativeUrl = isPriv
       ? `/api/v1/uploads/private/${file.filename}`
@@ -152,23 +185,16 @@ export class UploadsController {
 
     let resolvedUrl = relativeUrl;
     if (!isPriv) {
-      const configuredBase = (process.env.PUBLIC_MEDIA_BASE_URL || '').trim().replace(/\/+$/, '');
-      if (configuredBase) {
-        resolvedUrl = `${configuredBase}${relativeUrl}`;
-      } else if (req?.get?.('host')) {
-        const protoHeader = req.headers?.['x-forwarded-proto'];
-        const proto =
-          typeof protoHeader === 'string' && protoHeader.trim()
-            ? protoHeader.split(',')[0].trim()
-            : req.protocol || 'https';
-        resolvedUrl = `${proto}://${req.get('host')}${relativeUrl}`;
+      const origin = buildPublicOrigin(req);
+      if (origin) {
+        resolvedUrl = `${origin}${relativeUrl}`;
       }
     }
 
     return {
       filename: file.filename,
-      originalName: file.originalname,
-      mimetype: file.mimetype,
+      originalName: file.originalname || file.filename,
+      mimetype: effectiveMime,
       size: file.size,
       isPrivate: isPriv,
       url: resolvedUrl,
@@ -182,7 +208,6 @@ export class UploadsController {
     @CurrentCustomer() customer: any,
     @Res() res: Response,
   ) {
-    // Ownership check is inside the service
     await this.uploadsService.streamPrivateFile(customer.id, filename, res);
   }
 }

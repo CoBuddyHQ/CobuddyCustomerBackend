@@ -1,0 +1,36 @@
+import { UploadsService } from './uploads.service';
+
+describe('Customer UploadsService DB blob persistence fallback', () => {
+  it('stores public upload binary data in DB and serves it when local container disk misses the file', async () => {
+    const payload = Buffer.from('ffd8ffe000104a464946', 'hex');
+    const prisma = {
+      customerUpload: {
+        upsert: jest.fn().mockResolvedValue({ id: 'u-1' }),
+        findUnique: jest.fn().mockResolvedValue({
+          filename: 'missing-disk-photo.jpg',
+          mimeType: 'image/jpeg',
+          isPrivate: false,
+          data: Uint8Array.from(payload),
+        }),
+      },
+    };
+    const service = new UploadsService(prisma as any);
+
+    await service.registerFile('cust-1', 'missing-disk-photo.jpg', 'photo.jpg', 'image/jpeg', false, payload, payload.length);
+    expect(prisma.customerUpload.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { filename: 'missing-disk-photo.jpg' },
+        create: expect.objectContaining({ isPrivate: false }),
+      }),
+    );
+
+    const res = {
+      setHeader: jest.fn(),
+      send: jest.fn(),
+    };
+    await service.streamPublicFile('missing-disk-photo.jpg', res as any);
+    expect(res.setHeader).toHaveBeenCalledWith('Content-Type', 'image/jpeg');
+    expect(res.setHeader).toHaveBeenCalledWith('Cross-Origin-Resource-Policy', 'cross-origin');
+    expect(res.send).toHaveBeenCalledWith(payload);
+  });
+});

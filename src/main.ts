@@ -6,6 +6,7 @@ import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { PrismaService } from './prisma/prisma.service';
+import { UploadsService } from './modules/uploads/uploads.service';
 import { RedisIoAdapter } from './common/adapters/redis-io.adapter';
 import { isValidRedisUrl, parseCorsOrigin } from './config/redis';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -55,6 +56,12 @@ async function bootstrap() {
     rawBody: true,
   });
 
+  // Trust reverse proxy headers (Azure App Service / FrontDoor) so req.protocol & req.ip reflect HTTPS cleanly
+  const expressInstance = app.getHttpAdapter().getInstance();
+  if (typeof expressInstance?.set === 'function') {
+    expressInstance.set('trust proxy', 1);
+  }
+
   const redisIoAdapter = new RedisIoAdapter(app, 'customer:socket.io');
   await redisIoAdapter.connectToRedis(process.env.REDIS_URL);
   app.useWebSocketAdapter(redisIoAdapter);
@@ -66,6 +73,17 @@ async function bootstrap() {
   // ── SECURITY & COMPRESSION ────────────────────────────────────────────────
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(compression());
+
+  // Fallback handler when ServeStatic misses an ephemeral container file — serves directly from Postgres CustomerUpload.data
+  const uploadsService = app.get(UploadsService);
+  app.use('/uploads/public/:filename', async (req: any, res: any, next: any) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    try {
+      await uploadsService.streamPublicFile(req.params.filename, res);
+    } catch {
+      next();
+    }
+  });
 
   // ── CORS ──────────────────────────────────────────────────────────────────
   // In production CORS_ORIGIN must be explicitly set; fallback to '*' only in dev.

@@ -503,6 +503,8 @@ model CustomerUpload {
   filename     String   @unique
   originalName String
   mimeType     String
+  size         Int?
+  data         Bytes?
   isPrivate    Boolean  @default(true)
   createdAt    DateTime @default(now())
   customer     Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)

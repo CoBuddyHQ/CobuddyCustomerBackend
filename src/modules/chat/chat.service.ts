@@ -11,6 +11,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { ChatGateway } from './chat.gateway';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 
+import { resolveConfiguredIceServers } from './call-ice.util';
+
 export interface ParticipantIdentity {
   role: 'customer' | 'companion' | 'staff';
   id: string;
@@ -27,6 +29,8 @@ export interface SendMessagePayload {
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
+  private readonly inFlightClientMessages = new Map<string, Promise<any>>();
+  private readonly pendingInboundCalls = new Map<string, { signal: any; expiresAt: number }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -445,72 +449,116 @@ export class ChatService {
     }
 
     const resolvedConvId = conv.id;
+    const cleanClientId = payload.clientMessageId?.trim() || undefined;
+    const inFlightKey = cleanClientId ? `${resolvedConvId}:${cleanClientId}` : null;
 
-    // clientMessageId Idempotency: Return existing message if client retries
-    if (payload.clientMessageId) {
-      const existing = await this.prisma.customerMessage.findFirst({
-        where: {
-          conversationId: resolvedConvId,
-          clientMessageId: payload.clientMessageId,
-        },
+    if (inFlightKey && this.inFlightClientMessages.has(inFlightKey)) {
+      return this.inFlightClientMessages.get(inFlightKey)!;
+    }
+
+    const executePersist = async () => {
+      // clientMessageId Idempotency: Return existing message if client retries
+      if (cleanClientId) {
+        const existing = await this.prisma.customerMessage.findFirst({
+          where: {
+            conversationId: resolvedConvId,
+            clientMessageId: cleanClientId,
+          },
+        });
+        if (existing) {
+          return existing;
+        }
+      }
+
+      // Guard against rapid duplicate double-taps (same sender + content within 2 seconds)
+      const latest = await this.prisma.customerMessage.findFirst({
+        where: { conversationId: resolvedConvId },
+        orderBy: { createdAt: 'desc' },
       });
-      if (existing) {
-        return existing;
+      if (
+        latest &&
+        latest.senderId === sender.id &&
+        latest.senderType === sender.role &&
+        (latest.text || '') === (text || '') &&
+        (latest.attachmentUrl || '') === (attachmentUrl || '') &&
+        latest.createdAt &&
+        Date.now() - new Date(latest.createdAt).getTime() < 2000
+      ) {
+        return latest;
+      }
+
+      const senderName =
+        sender.name ||
+        (sender.role === 'customer'
+          ? conv.customerName || 'Customer'
+          : sender.role === 'companion'
+          ? conv.companionName || 'Companion'
+          : 'CoBuddy Support');
+
+      const previewLabel =
+        attachmentUrl && (!text || text === '[Attachment]')
+          ? payload.attachmentType === 'video'
+            ? '🎥 Video'
+            : '📷 Photo'
+          : text || '[Attachment]';
+
+      // Atomic DB persistence
+      const [message] = await this.prisma.$transaction([
+        this.prisma.customerMessage.create({
+          data: {
+            conversationId: resolvedConvId,
+            clientMessageId: cleanClientId || null,
+            senderType: sender.role,
+            senderId: sender.id,
+            senderName,
+            text: text || null,
+            attachmentUrl: attachmentUrl || null,
+            attachmentType: payload.attachmentType || null,
+          },
+        }),
+        this.prisma.customerConversation.update({
+          where: { id: resolvedConvId },
+          data: {
+            lastMessage: previewLabel,
+            lastMessageAt: new Date(),
+            customerUnreadCount: sender.role !== 'customer' ? { increment: 1 } : undefined,
+            companionUnreadCount: sender.role !== 'companion' ? { increment: 1 } : undefined,
+            unreadCount: sender.role !== 'customer' ? { increment: 1 } : 0,
+          },
+        }),
+      ]);
+
+      // 1. Broadcast to Customer Chat Room
+      this.chatGateway.broadcastNewMessage(resolvedConvId, message);
+
+      // 2. Relay or sync depending on conversation type
+      if (conv.isConcierge) {
+        this.syncConciergeMessageToSupport(conv, sender, previewLabel).catch((err) => {
+          this.logger.warn(`Failed to sync concierge message to Admin: ${err.message}`);
+        });
+      } else if (sender.role !== 'companion' && conv.companionId) {
+        this.relayToCompanionBackend(conv, message).catch((err) => {
+          this.logger.warn(`Failed to relay message to Companion backend: ${err.message}`);
+        });
+      }
+
+      // 3. Dispatch offline in-app notification if recipient is offline
+      this.dispatchOfflineNotification(conv, sender, previewLabel).catch(() => {});
+
+      return message;
+    };
+
+    const promise = executePersist();
+    if (inFlightKey) {
+      this.inFlightClientMessages.set(inFlightKey, promise);
+    }
+    try {
+      return await promise;
+    } finally {
+      if (inFlightKey) {
+        this.inFlightClientMessages.delete(inFlightKey);
       }
     }
-
-    const senderName =
-      sender.name ||
-      (sender.role === 'customer'
-        ? conv.customerName || 'Customer'
-        : sender.role === 'companion'
-        ? conv.companionName || 'Companion'
-        : 'CoBuddy Support');
-
-    // Atomic DB persistence
-    const [message] = await this.prisma.$transaction([
-      this.prisma.customerMessage.create({
-        data: {
-          conversationId: resolvedConvId,
-          clientMessageId: payload.clientMessageId || null,
-          senderType: sender.role,
-          senderId: sender.id,
-          senderName,
-          text: text || null,
-          attachmentUrl: attachmentUrl || null,
-          attachmentType: payload.attachmentType || null,
-        },
-      }),
-      this.prisma.customerConversation.update({
-        where: { id: resolvedConvId },
-        data: {
-          lastMessage: text || '[Attachment]',
-          lastMessageAt: new Date(),
-          customerUnreadCount: sender.role !== 'customer' ? { increment: 1 } : undefined,
-          companionUnreadCount: sender.role !== 'companion' ? { increment: 1 } : undefined,
-          unreadCount: sender.role !== 'customer' ? { increment: 1 } : 0,
-        },
-      }),
-    ]);
-
-    // 1. Broadcast to Customer Chat Room
-    this.chatGateway.broadcastNewMessage(resolvedConvId, message);
-
-    // 2. Relay or sync depending on conversation type
-    if (conv.isConcierge) {
-      this.syncConciergeMessageToSupport(conv, sender, text || '[Attachment]').catch((err) => {
-        this.logger.warn(`Failed to sync concierge message to Admin: ${err.message}`);
-      });
-    } else if (sender.role !== 'companion' && conv.companionId) {
-      this.relayToCompanionBackend(conv, message).catch((err) => {
-        this.logger.warn(`Failed to relay message to Companion backend: ${err.message}`);
-      });
-    }
-
-    // 3. Dispatch offline in-app notification if recipient is offline
-    this.dispatchOfflineNotification(conv, sender, text || '[Attachment]').catch(() => {});
-
-    return message;
   }
 
   // ── 7. Mark Conversation Read ──────────────────────────────────────────────
@@ -911,6 +959,13 @@ export class ChatService {
       throw new BadRequestException('callId and event are required');
     }
 
+    if (['call_accept', 'call_decline', 'call_end', 'call_busy'].includes(payload.event)) {
+      const existing = this.pendingInboundCalls.get(sender.id);
+      if (existing && (!payload.callId || existing.signal?.callId === payload.callId)) {
+        this.pendingInboundCalls.delete(sender.id);
+      }
+    }
+
     let conv = await this.prisma.customerConversation.findUnique({
       where: { id: targetId },
     });
@@ -996,6 +1051,20 @@ export class ChatService {
     return { relayed: ok, callId: payload.callId, event: payload.event };
   }
 
+  getIceServers() {
+    return { iceServers: resolveConfiguredIceServers() };
+  }
+
+  getPendingInboundCall(customerId: string) {
+    const entry = this.pendingInboundCalls.get(customerId);
+    if (!entry) return { pendingCall: null };
+    if (Date.now() > entry.expiresAt) {
+      this.pendingInboundCalls.delete(customerId);
+      return { pendingCall: null };
+    }
+    return { pendingCall: entry.signal };
+  }
+
   async handleInboundCallRelay(body: {
     customerId?: string;
     bookingId?: string;
@@ -1028,7 +1097,20 @@ export class ChatService {
       return { delivered: false, reason: 'Recipient customer not resolved' };
     }
 
+    const ev = body.signal?.event;
+    if (ev === 'call_initiate') {
+      this.pendingInboundCalls.set(customerId, {
+        signal: body.signal,
+        expiresAt: Date.now() + 45_000,
+      });
+    } else if (ev === 'call_accept' || ev === 'call_decline' || ev === 'call_end' || ev === 'call_busy') {
+      const existing = this.pendingInboundCalls.get(customerId);
+      if (existing && (!body.signal?.callId || existing.signal?.callId === body.signal.callId)) {
+        this.pendingInboundCalls.delete(customerId);
+      }
+    }
+
     this.chatGateway.emitCallSignalToUser(customerId, body.signal);
-    return { delivered: true, customerId, event: body.signal?.event };
+    return { delivered: true, customerId, event: ev };
   }
 }

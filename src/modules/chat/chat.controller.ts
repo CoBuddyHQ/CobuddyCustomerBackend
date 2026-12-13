@@ -98,6 +98,18 @@ export class ChatController {
     );
   }
 
+  @Get('calls/ice-servers')
+  @ApiOperation({ summary: 'Get WebRTC STUN/TURN ICE server configuration' })
+  getIceServers() {
+    return this.chatService.getIceServers();
+  }
+
+  @Get('calls/pending')
+  @ApiOperation({ summary: 'Recover active incoming call if socket missed call_initiate' })
+  getPendingIncomingCall(@CurrentCustomer() customer: any) {
+    return this.chatService.getPendingInboundCall(customer.id);
+  }
+
   @Post('conversations/:id/call/signal')
   @ApiOperation({ summary: 'Relay real-time voice call signal to companion' })
   relayCallSignal(
@@ -111,6 +123,7 @@ export class ChatController {
         | 'call_ringing'
         | 'call_accept'
         | 'call_decline'
+        | 'call_busy'
         | 'call_end'
         | 'webrtc_offer'
         | 'webrtc_answer'
