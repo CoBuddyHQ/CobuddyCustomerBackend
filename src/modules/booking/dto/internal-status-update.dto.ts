@@ -50,6 +50,38 @@ export class InternalStatusUpdateDto {
   startedAt?: string;
 
   @IsOptional()
+  @IsString()
+  endedAt?: string;
+
+  @IsOptional()
+  @IsString()
+  eventTimestamp?: string;
+
+  @IsOptional()
+  @IsString()
+  companionSessionId?: string;
+
+  @IsOptional()
+  @IsString()
+  actorType?: string;
+
+  @IsOptional()
+  @IsString()
+  actorId?: string;
+
+  @IsOptional()
+  @IsString()
+  endedByActorType?: string;
+
+  @IsOptional()
+  @IsString()
+  endedByActorId?: string;
+
+  @IsOptional()
+  @IsString()
+  sourceEvent?: string;
+
+  @IsOptional()
   @IsNumber()
   extraMinutes?: number;
 }

@@ -1,4 +1,5 @@
-import { IsString, IsOptional, IsBoolean, IsNumber, Min } from 'class-validator';
+import { IsString, IsOptional, IsBoolean, IsNumber, Min, Max } from 'class-validator';
+import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CompanionFilterDto {
@@ -18,19 +19,34 @@ export class CompanionFilterDto {
   city?: string;
 
   @ApiPropertyOptional()
+  @Type(() => Number)
   @IsNumber()
   @IsOptional()
   minRating?: number;
 
   @ApiPropertyOptional()
+  @Type(() => Number)
   @IsNumber()
   @IsOptional()
   maxPrice?: number;
 
   @ApiPropertyOptional()
+  @Type(() => Number)
   @IsNumber()
   @IsOptional()
   maxDistance?: number;
+
+  @ApiPropertyOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @IsOptional()
+  lat?: number;
+
+  @ApiPropertyOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @IsOptional()
+  lng?: number;
 
   @ApiPropertyOptional()
   @IsBoolean()
@@ -53,12 +69,14 @@ export class CompanionFilterDto {
   filterLanguage?: string;
 
   @ApiPropertyOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(1)
   @IsOptional()
   page?: number;
 
   @ApiPropertyOptional()
+  @Type(() => Number)
   @IsNumber()
   @Min(1)
   @IsOptional()

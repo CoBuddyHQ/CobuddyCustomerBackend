@@ -1,10 +1,28 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { UpdateProfileDto, CompleteOnboardingDto } from './dto/profile.dto';
+import { CompanionClientService } from '../companion-client/companion-client.service';
+import {
+  UpdateProfileDto,
+  CompleteOnboardingDto,
+  SubmitLegalConsentDto,
+  AcceptedPolicyItemDto,
+} from './dto/profile.dto';
 
 @Injectable()
 export class ProfileService {
-  constructor(private prisma: PrismaService) {}
+  private readonly logger = new Logger(ProfileService.name);
+
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly companionClient?: CompanionClientService,
+  ) {}
 
   private async buildEnrichedProfile(customer: any) {
     const [reviewsCount, totalSessions] = await Promise.all([
@@ -181,25 +199,210 @@ export class ProfileService {
     return { success: true, message: 'Interests updated successfully', interests: customer.interests };
   }
 
-  async submitLegalConsent(customerId: string, dto: any) {
+  async getLegalConsentStatus(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: {
+        id: true,
+        tosAccepted: true,
+        tosAcceptedAt: true,
+        privacyAccepted: true,
+        privacyAcceptedAt: true,
+        communityGuidelinesAccepted: true,
+        communityGuidelinesAcceptedAt: true,
+        safetyAgreementAccepted: true,
+        safetyAgreementAcceptedAt: true,
+        onboardingStep: true,
+        isOnboardingComplete: true,
+      },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+
+    const bundle = await this.companionClient?.getMasterDataBundle().catch(() => null);
+    const publishedPolicies = Array.isArray(bundle?.publishedPolicies) ? bundle.publishedPolicies : [];
+
+    return {
+      customerId: customer.id,
+      tosAccepted: customer.tosAccepted,
+      tosAcceptedAt: customer.tosAcceptedAt,
+      privacyAccepted: customer.privacyAccepted,
+      privacyAcceptedAt: customer.privacyAcceptedAt,
+      communityGuidelinesAccepted: customer.communityGuidelinesAccepted,
+      communityGuidelinesAcceptedAt: customer.communityGuidelinesAcceptedAt,
+      safetyAgreementAccepted: customer.safetyAgreementAccepted,
+      safetyAgreementAcceptedAt: customer.safetyAgreementAcceptedAt,
+      allAccepted:
+        Boolean(customer.tosAccepted) &&
+        Boolean(customer.privacyAccepted) &&
+        Boolean(customer.safetyAgreementAccepted) &&
+        Boolean(customer.communityGuidelinesAccepted),
+      onboardingStep: customer.onboardingStep,
+      isOnboardingComplete: customer.isOnboardingComplete,
+      publishedPolicies,
+    };
+  }
+
+  async submitLegalConsent(
+    customerId: string,
+    dto: SubmitLegalConsentDto,
+    meta?: { ipAddress?: string; userAgent?: string; requestId?: string },
+  ) {
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        tosAccepted: true,
+        tosAcceptedAt: true,
+        privacyAccepted: true,
+        privacyAcceptedAt: true,
+        communityGuidelinesAccepted: true,
+        communityGuidelinesAcceptedAt: true,
+        safetyAgreementAccepted: true,
+        safetyAgreementAcceptedAt: true,
+        onboardingStep: true,
+        isOnboardingComplete: true,
+      },
+    });
+    if (!existing) throw new NotFoundException('Customer not found');
+
+    const allFlag = dto?.allAccepted === true;
+    const tosAccepted = allFlag || dto?.tosAccepted === true;
+    const privacyAccepted = allFlag || dto?.privacyAccepted === true;
+    const safetyAgreementAccepted = allFlag || dto?.safetyAgreementAccepted === true;
+    const communityGuidelinesAccepted =
+      allFlag ||
+      (dto?.communityGuidelinesAccepted !== false &&
+        (dto?.communityGuidelinesAccepted === true || (tosAccepted && privacyAccepted && safetyAgreementAccepted)));
+
+    if (!tosAccepted || !privacyAccepted || !safetyAgreementAccepted || !communityGuidelinesAccepted) {
+      throw new BadRequestException(
+        'All required Terms of Service, Privacy Policy, and Safety Agreement items must be accepted.',
+      );
+    }
+
+    const submittedItems: AcceptedPolicyItemDto[] = Array.isArray(dto?.acceptedPolicies) && dto.acceptedPolicies.length > 0
+      ? dto.acceptedPolicies
+      : Array.isArray(dto?.policyConsents) && dto.policyConsents.length > 0
+        ? dto.policyConsents
+        : [];
+
+    let verifiedPolicies: Array<{ policyId?: string; docKey?: string; version?: string }> = [];
+    let adminAuditSynced = false;
+
+    if (this.companionClient) {
+      const bundle = await this.companionClient.getMasterDataBundle(true).catch(() => null);
+      const publishedPolicies: Array<{ id: string; docKey: string; version: string }> = Array.isArray(
+        bundle?.publishedPolicies,
+      )
+        ? bundle.publishedPolicies
+        : [];
+
+      if (submittedItems.length > 0) {
+        if (publishedPolicies.length === 0) {
+          throw new ConflictException(
+            'Unable to verify current published policies from Admin. Please try again shortly.',
+          );
+        }
+        const matchedIds = new Set<string>();
+        for (const item of submittedItems) {
+          const match = publishedPolicies.find((p) => {
+            if (item.policyId && item.version) {
+              return p.id === item.policyId && String(p.version) === String(item.version);
+            }
+            if (item.docKey && item.version) {
+              return p.docKey === item.docKey && String(p.version) === String(item.version);
+            }
+            return false;
+          });
+          if (!match) {
+            throw new ConflictException(
+              `Policy ${item.docKey || item.policyId || 'document'} version ${item.version || 'unknown'} is outdated or invalid. Please review the latest policies.`,
+            );
+          }
+          if (!matchedIds.has(match.id)) {
+            matchedIds.add(match.id);
+            verifiedPolicies.push({
+              policyId: match.id,
+              docKey: match.docKey,
+              version: String(match.version),
+            });
+          }
+        }
+        const missingPublished = publishedPolicies.filter((p) => !matchedIds.has(p.id));
+        if (missingPublished.length > 0) {
+          throw new BadRequestException(
+            `Please accept all active published policies (${missingPublished.map((p) => p.docKey).join(', ')}).`,
+          );
+        }
+      } else if (publishedPolicies.length > 0) {
+        verifiedPolicies = publishedPolicies.map((p) => ({
+          policyId: p.id,
+          docKey: p.docKey,
+          version: String(p.version),
+        }));
+      }
+
+      if (verifiedPolicies.length > 0) {
+        const syncResult = await this.companionClient.syncLegalConsentToAdmin({
+          userId: customerId,
+          userType: 'CUSTOMER',
+          userName: existing.name || undefined,
+          userPhone: existing.phone || undefined,
+          policies: verifiedPolicies,
+          acceptedAt: (existing.tosAcceptedAt || new Date()).toISOString(),
+          ipAddress: meta?.ipAddress,
+          userAgent: meta?.userAgent,
+          requestId: meta?.requestId,
+          idempotencyKey: dto?.idempotencyKey,
+        });
+        adminAuditSynced = Boolean(syncResult?.success);
+      }
+    }
+
+    const alreadyAcceptedLocal =
+      Boolean(existing.tosAccepted) &&
+      Boolean(existing.privacyAccepted) &&
+      Boolean(existing.communityGuidelinesAccepted) &&
+      Boolean(existing.safetyAgreementAccepted);
+    const now = new Date();
+    const shouldAdvanceStep = !existing.onboardingStep || existing.onboardingStep === 'legal_consent';
+
     const customer = await this.prisma.customer.update({
       where: { id: customerId },
       data: {
-        tosAccepted: dto.tosAccepted ?? true,
-        tosAcceptedAt: new Date(),
-        privacyAccepted: dto.privacyAccepted ?? true,
-        privacyAcceptedAt: new Date(),
-        communityGuidelinesAccepted: dto.communityGuidelinesAccepted ?? true,
-        communityGuidelinesAcceptedAt: new Date(),
-        safetyAgreementAccepted: dto.safetyAgreementAccepted ?? true,
-        safetyAgreementAcceptedAt: new Date(),
-        onboardingStep: 'location',
+        tosAccepted: true,
+        tosAcceptedAt: existing.tosAccepted && existing.tosAcceptedAt ? existing.tosAcceptedAt : now,
+        privacyAccepted: true,
+        privacyAcceptedAt: existing.privacyAccepted && existing.privacyAcceptedAt ? existing.privacyAcceptedAt : now,
+        communityGuidelinesAccepted: true,
+        communityGuidelinesAcceptedAt:
+          existing.communityGuidelinesAccepted && existing.communityGuidelinesAcceptedAt
+            ? existing.communityGuidelinesAcceptedAt
+            : now,
+        safetyAgreementAccepted: true,
+        safetyAgreementAcceptedAt:
+          existing.safetyAgreementAccepted && existing.safetyAgreementAcceptedAt
+            ? existing.safetyAgreementAcceptedAt
+            : now,
+        onboardingStep: shouldAdvanceStep ? 'location' : existing.onboardingStep,
       },
     });
 
+    this.logger.log(
+      `[LegalConsent] [${meta?.requestId || 'no-req-id'}] Customer ${customerId} accepted (${verifiedPolicies.length} policies, alreadyAccepted=${alreadyAcceptedLocal}, adminAuditSynced=${adminAuditSynced})`,
+    );
+
     return {
       success: true,
-      message: 'Legal consent recorded successfully',
+      alreadyAccepted: alreadyAcceptedLocal,
+      adminAuditSynced,
+      requestId: meta?.requestId || null,
+      acceptedPolicies: verifiedPolicies,
+      message: alreadyAcceptedLocal
+        ? 'Legal consent already recorded.'
+        : 'Legal consent recorded successfully.',
       onboardingStep: customer.onboardingStep,
       customer: this.buildProfileResponse(customer),
     };

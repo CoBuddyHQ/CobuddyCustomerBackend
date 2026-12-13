@@ -69,6 +69,76 @@ export class PaymentService {
     @Optional() private readonly companionClient?: CompanionClientService,
   ) {}
 
+  private getCheckoutTokenSecret(): string {
+    const secret =
+      process.env.RAZORPAY_KEY_SECRET ||
+      process.env.JWT_ACCESS_SECRET ||
+      process.env.JWT_SECRET ||
+      process.env.INTERNAL_SERVICE_SECRET ||
+      (process.env.NODE_ENV !== 'production' ? 'dev-checkout-token-secret' : '');
+    if (!secret) {
+      throw new ServiceUnavailableException(
+        'Checkout token verification secret is not configured.',
+      );
+    }
+    return secret;
+  }
+
+  createCheckoutSessionToken(orderId: string, customerId: string): string {
+    const expiresAt = Date.now() + 20 * 60 * 1000;
+    const payload = `${orderId}|${customerId}|${expiresAt}`;
+    const sig = crypto
+      .createHmac('sha256', this.getCheckoutTokenSecret())
+      .update(payload)
+      .digest('hex');
+    return Buffer.from(`${payload}|${sig}`, 'utf8').toString('base64url');
+  }
+
+  private verifyCheckoutSessionToken(orderId: string, token: string): string {
+    if (!token || typeof token !== 'string') {
+      throw new BadRequestException('Checkout token is required.');
+    }
+    let decoded = '';
+    try {
+      decoded = Buffer.from(token, 'base64url').toString('utf8');
+    } catch {
+      throw new BadRequestException('Invalid checkout token.');
+    }
+    const parts = decoded.split('|');
+    if (parts.length !== 4) {
+      throw new BadRequestException('Malformed checkout token.');
+    }
+    const [tokOrderId, tokCustomerId, expStr, providedSig] = parts;
+    if (tokOrderId !== orderId || !tokCustomerId) {
+      throw new BadRequestException('Checkout token does not match order.');
+    }
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp < Date.now()) {
+      throw new BadRequestException('Checkout session expired. Return to the app and retry payment.');
+    }
+    const expectedSig = crypto
+      .createHmac('sha256', this.getCheckoutTokenSecret())
+      .update(`${tokOrderId}|${tokCustomerId}|${expStr}`)
+      .digest('hex');
+    if (
+      !/^[a-f0-9]{64}$/i.test(providedSig) ||
+      providedSig.length !== expectedSig.length ||
+      !crypto.timingSafeEqual(Buffer.from(providedSig, 'hex'), Buffer.from(expectedSig, 'hex'))
+    ) {
+      throw new BadRequestException('Invalid checkout signature.');
+    }
+    return tokCustomerId;
+  }
+
+  private escapeHtml(raw: unknown): string {
+    return String(raw ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   private getRazorpayClient() {
     const keyId = process.env.RAZORPAY_KEY_ID;
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
@@ -259,6 +329,35 @@ export class PaymentService {
       );
     }
     const amountInPaise = Math.round(amount * 100);
+
+    // Reuse active open order for this booking+amount to prevent duplicate orders on double-tap/reopen.
+    if (this.prisma.customerRazorpayOrder?.findFirst) {
+      const openOrder = await this.prisma.customerRazorpayOrder.findFirst({
+        where: { customerId, bookingId, status: 'created' },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (openOrder) {
+        if (Math.round(openOrder.amount * 100) === amountInPaise) {
+          const checkoutToken = this.createCheckoutSessionToken(openOrder.orderId, customerId);
+          return {
+            keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
+            orderId: openOrder.orderId,
+            amount: amountInPaise,
+            currency: openOrder.currency || 'INR',
+            receipt: openOrder.receipt,
+            description: openOrder.description || `Booking: ${booking.activityName}`,
+            reused: true,
+            checkoutPath: `/payments/checkout/${encodeURIComponent(openOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
+          };
+        }
+        // Booking price changed since the previous unpaid order — expire stale order as failed.
+        await this.prisma.customerRazorpayOrder.updateMany?.({
+          where: { customerId, bookingId, status: 'created' },
+          data: { status: 'failed' },
+        });
+      }
+    }
+
     // Provider receipts have a 40-character limit.
     const receipt = `bk_${crypto.randomUUID()}`;
 
@@ -307,6 +406,7 @@ export class PaymentService {
       },
     });
 
+    const checkoutToken = this.createCheckoutSessionToken(rzpOrder.id, customerId);
     return {
       keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
       orderId: rzpOrder.id,
@@ -314,6 +414,8 @@ export class PaymentService {
       currency: 'INR',
       receipt,
       description: `Booking: ${booking.activityName}`,
+      reused: false,
+      checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
     };
   }
 
@@ -500,6 +602,90 @@ export class PaymentService {
     return order;
   }
 
+  async getLatestBookingOrder(customerId: string, bookingId: string) {
+    const booking = await this.prisma.customerBooking.findFirst({
+      where: { id: bookingId, customerId },
+      select: { id: true, status: true, paymentStatus: true, totalAmount: true },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    const order = this.prisma.customerRazorpayOrder?.findFirst
+      ? await this.prisma.customerRazorpayOrder.findFirst({
+          where: { bookingId: booking.id, customerId },
+          orderBy: { createdAt: 'desc' },
+          select: {
+            orderId: true,
+            paymentId: true,
+            bookingId: true,
+            status: true,
+            amount: true,
+            currency: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+        })
+      : null;
+    return {
+      bookingId: booking.id,
+      bookingStatus: booking.status,
+      paymentStatus: booking.paymentStatus,
+      totalAmount: booking.totalAmount,
+      order: order ?? null,
+    };
+  }
+
+  async markOrderFailed(customerId: string, orderId: string) {
+    const order = await this.prisma.customerRazorpayOrder.findFirst({
+      where: { orderId, customerId },
+    });
+    if (!order) throw new NotFoundException('Order not found');
+    if (order.status === 'paid') {
+      return { orderId: order.orderId, status: 'paid', paymentId: order.paymentId };
+    }
+    if (order.status === 'created') {
+      await this.prisma.customerRazorpayOrder.updateMany?.({
+        where: { orderId, customerId, status: 'created' },
+        data: { status: 'failed' },
+      });
+    }
+    return { orderId: order.orderId, status: 'failed' };
+  }
+
+  async renderHostedCheckoutHtml(orderId: string, token: string): Promise<string> {
+    const customerId = this.verifyCheckoutSessionToken(orderId, token);
+    const order = await this.prisma.customerRazorpayOrder.findFirst({
+      where: { orderId, customerId },
+    });
+    if (!order) {
+      throw new NotFoundException('Payment order not found.');
+    }
+    if (order.status === 'paid') {
+      return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoBuddy Payment Verified</title></head><body style="background:#0B0E17;color:#F8FAFC;font-family:sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24;text-align:center"><div><h2 style="color:#10B981">Payment Verified</h2><p>Order ${this.escapeHtml(order.orderId)} is already paid. Please switch back to the CoBuddy app.</p></div></body></html>`;
+    }
+    const keyId = process.env.RAZORPAY_KEY_ID || '';
+    const amountPaise = Math.round(order.amount * 100);
+    const verifyPath = `/api/v1/payments/checkout/${encodeURIComponent(order.orderId)}/verify?token=${encodeURIComponent(token)}`;
+    return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoBuddy Secure Checkout</title><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body style="background:#0B0E17;color:#F8FAFC;font-family:sans-serif;padding:24px;text-align:center"><h2 style="color:#D4AF37">CoBuddy Escrow Checkout</h2><p id="status">Opening Razorpay checkout for ₹${this.escapeHtml(order.amount)}...</p><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:12px;padding:12px 20px;font-weight:700" onclick="openCheckout()">Retry Checkout</button><script>var options=${JSON.stringify({ key: keyId, amount: amountPaise, currency: order.currency || 'INR', name: 'CoBuddy', description: order.description || 'CoBuddy Payment', order_id: order.orderId, theme: { color: '#D4AF37' } })};options.handler=function(resp){document.getElementById('status').innerText='Verifying payment with CoBuddy server...';fetch(${JSON.stringify(verifyPath)},{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(resp)}).then(function(r){return r.json().then(function(d){return {ok:r.ok,data:d};});}).then(function(res){if(res.ok){document.getElementById('status').innerText='Payment confirmed! You may return to the CoBuddy app.';}else{document.getElementById('status').innerText='Verification failed: '+(res.data&&res.data.message||'Try again');document.getElementById('retryBtn').style.display='inline-block';}}).catch(function(){document.getElementById('status').innerText='Network error verifying payment. Return to app to check status.';document.getElementById('retryBtn').style.display='inline-block';});};options.modal={ondismiss:function(){document.getElementById('status').innerText='Checkout closed before completion. Tap Retry or return to CoBuddy.';document.getElementById('retryBtn').style.display='inline-block';}};function openCheckout(){if(typeof Razorpay==='undefined'){document.getElementById('status').innerText='Could not load Razorpay Checkout script.';document.getElementById('retryBtn').style.display='inline-block';return;}var rzp=new Razorpay(options);rzp.on('payment.failed',function(e){document.getElementById('status').innerText='Payment failed: '+(e&&e.error&&e.error.description||'Declined');document.getElementById('retryBtn').style.display='inline-block';});rzp.open();}openCheckout();</script></body></html>`;
+  }
+
+  async verifyHostedCheckout(orderId: string, token: string, body: PaymentVerification) {
+    const customerId = this.verifyCheckoutSessionToken(orderId, token);
+    const order = await this.prisma.customerRazorpayOrder.findFirst({
+      where: { orderId, customerId },
+      select: { orderId: true, bookingId: true },
+    });
+    if (!order) {
+      throw new NotFoundException('Payment order not found.');
+    }
+    const normalizedBody: PaymentVerification = {
+      ...body,
+      razorpay_order_id: body.razorpay_order_id || body.razorpayOrderId || orderId,
+    };
+    if (order.bookingId) {
+      return this.verifyPayment(customerId, normalizedBody);
+    }
+    return this.verifyWalletTopup(customerId, normalizedBody);
+  }
+
   async addMoney(customerId: string, amount: number, description?: string) {
     if (
       !Number.isFinite(amount) ||
@@ -565,11 +751,13 @@ export class PaymentService {
       },
     });
 
+    const checkoutToken = this.createCheckoutSessionToken(rzpOrder.id, customerId);
     return {
       keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
       orderId: rzpOrder.id,
       amount: amountInPaise,
       currency: 'INR',
+      checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
     };
   }
 

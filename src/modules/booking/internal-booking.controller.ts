@@ -1,4 +1,4 @@
-import { Controller, Post, Param, Body, UseGuards, HttpCode, HttpStatus, BadRequestException } from '@nestjs/common';
+import { Controller, Get, Post, Param, Body, UseGuards, HttpCode, HttpStatus, BadRequestException } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiHeader } from '@nestjs/swagger';
 import { BookingService } from './booking.service';
 import { InternalStatusUpdateDto } from './dto/internal-status-update.dto';
@@ -37,6 +37,14 @@ export class InternalBookingController {
     @Body() dto: InternalStatusUpdateDto,
   ) {
     return this.bookingService.handleInternalStatusUpdate(bookingId, dto);
+  }
+
+  @Get('customers/:id/identity')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S endpoint from Admin to resolve customer name and status' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true, description: 'Internal S2S secret' })
+  async getCustomerIdentity(@Param('id') customerId: string) {
+    return this.bookingService.getCustomerIdentity(customerId);
   }
 
   @Post('/customers/:id/ban')

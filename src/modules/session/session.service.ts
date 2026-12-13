@@ -3,24 +3,39 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
+import { BookingService } from '../booking/booking.service';
+import { UpdateCustomerSessionLocationDto } from './dto/session-location.dto';
+import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 
 @Injectable()
 export class SessionService {
+  private readonly lastLocationTimestampBySession = new Map<string, number>();
+
   constructor(
     private prisma: PrismaService,
     @Optional() private companionClient?: CompanionClientService,
+    @Optional() private bookingService?: BookingService,
   ) {}
 
   // Maps raw session to the frontend Session interface
   private toSessionResponse(session: any) {
+    const publicBookingRef = resolvePublicBookingRef(session.booking?.bookingRef);
+    const sanitizedBooking = session.booking
+      ? {
+          ...session.booking,
+          bookingRef: publicBookingRef,
+        }
+      : null;
     return {
       id: session.id,
       bookingId: session.bookingId,
+      bookingRef: publicBookingRef,
       companionId: session.companionId,
       customerId: session.customerId,
       status: session.status,
@@ -33,7 +48,7 @@ export class SessionService {
       tipAmount: session.tipAmount ?? 0,
       companionName: session.booking?.companionName || 'Companion',
       createdAt: session.createdAt?.toISOString(),
-      booking: session.booking ?? null,
+      booking: sanitizedBooking,
     };
   }
 
@@ -66,6 +81,63 @@ export class SessionService {
     });
     if (!session) throw new NotFoundException('Session not found');
     return this.toSessionResponse(session);
+  }
+
+  private async syncSessionTransitionToAdmin(
+    bookingRecord: any,
+    sessionRecord: any,
+    status: 'in_progress' | 'completed',
+    options: {
+      companionSessionId?: string;
+      actualStartTime?: string;
+      actualEndTime?: string;
+      eventTimestamp: string;
+      actorType: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+      actorId: string;
+      endedByActorType?: 'CUSTOMER' | 'COMPANION' | 'ADMIN' | 'SYSTEM';
+      endedByActorId?: string;
+    },
+  ) {
+    if (!this.companionClient?.syncBookingToAdmin || !bookingRecord?.id) return;
+    if (this.bookingService?.buildAdminBookingSyncPayload) {
+      const fullPayload = await this.bookingService.buildAdminBookingSyncPayload(
+        { ...bookingRecord, sessions: sessionRecord ? [sessionRecord] : undefined },
+        status,
+        {
+          sessionId: options.companionSessionId || sessionRecord?.id,
+          customerSessionId: sessionRecord?.id,
+          companionSessionId: options.companionSessionId,
+          actualStartTime: options.actualStartTime,
+          actualEndTime: options.actualEndTime,
+          eventTimestamp: options.eventTimestamp,
+          actorType: options.actorType,
+          actorId: options.actorId,
+          endedByActorType: options.endedByActorType,
+          endedByActorId: options.endedByActorId,
+        },
+      );
+      await this.companionClient.syncBookingToAdmin(fullPayload);
+      return;
+    }
+
+    await this.companionClient.syncBookingToAdmin({
+      bookingId: bookingRecord.id,
+      ...(bookingRecord.bookingRef ? { bookingRef: bookingRecord.bookingRef } : {}),
+      sessionId: options.companionSessionId || sessionRecord?.id,
+      ...(sessionRecord?.id ? { customerSessionId: sessionRecord.id } : {}),
+      ...(options.companionSessionId ? { companionSessionId: options.companionSessionId } : {}),
+      customerId: bookingRecord.customerId,
+      ...(bookingRecord.companionId ? { companionId: bookingRecord.companionId } : {}),
+      ...(bookingRecord.companionName ? { companionName: bookingRecord.companionName } : {}),
+      status,
+      ...(options.actualStartTime ? { actualStartTime: options.actualStartTime } : {}),
+      ...(options.actualEndTime ? { actualEndTime: options.actualEndTime } : {}),
+      eventTimestamp: options.eventTimestamp,
+      actorType: options.actorType,
+      actorId: options.actorId,
+      ...(options.endedByActorType ? { endedByActorType: options.endedByActorType } : {}),
+      ...(options.endedByActorId ? { endedByActorId: options.endedByActorId } : {}),
+    });
   }
 
   async checkIn(customerId: string, bookingId: string) {
@@ -108,6 +180,14 @@ export class SessionService {
       });
       return updated;
     });
+
+    const startIso = (session.checkInTime || new Date()).toISOString();
+    this.syncSessionTransitionToAdmin(session.booking || booking, session, 'in_progress', {
+      actualStartTime: startIso,
+      eventTimestamp: startIso,
+      actorType: 'CUSTOMER',
+      actorId: customerId,
+    }).catch(() => {});
 
     return this.toSessionResponse(session);
   }
@@ -261,16 +341,158 @@ export class SessionService {
       return updatedSession;
     });
 
-    if (this.companionClient?.syncBookingToAdmin && session.bookingId) {
-      this.companionClient
-        .syncBookingToAdmin({
-          bookingId: session.bookingId,
-          status: 'completed',
-        })
-        .catch(() => {});
+    if (session.bookingId) {
+      const endedIso = completedAt.toISOString();
+      const startedIso = updated.checkInTime?.toISOString?.();
+      this.syncSessionTransitionToAdmin(updated.booking || session.booking, updated, 'completed', {
+        companionSessionId: confirmation.session?.id,
+        actualStartTime: startedIso,
+        actualEndTime: endedIso,
+        eventTimestamp: endedIso,
+        actorType: 'CUSTOMER',
+        actorId: customerId,
+        endedByActorType: 'CUSTOMER',
+        endedByActorId: customerId,
+      }).catch(() => {});
     }
+    this.notifyAdminLocationStop(session.bookingId || session.id, customerId, 'session_completed').catch(() => {});
 
     return this.toSessionResponse(updated);
+  }
+
+  private async notifyAdminLocationStop(bookingId: string, customerId: string, reason: string) {
+    const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminUrl || !secret) return false;
+    try {
+      const res = await fetch(`${adminUrl}/api/internal/sessions/location/stop`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-internal-service-key': secret,
+        },
+        body: JSON.stringify({
+          bookingId,
+          userId: customerId,
+          userType: 'CUSTOMER',
+          reason,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async updateSessionLocation(
+    customerId: string,
+    sessionId: string,
+    dto: UpdateCustomerSessionLocationDto,
+  ) {
+    const session = await this.prisma.customerSession.findFirst({
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+      },
+      include: { booking: true },
+    });
+    if (!session) throw new NotFoundException('Session not found');
+    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+      throw new ConflictException('Live location sharing is only allowed during an active session.');
+    }
+
+    if (dto.consentGranted === false) {
+      return this.stopSessionLocation(customerId, sessionId, 'consent_revoked');
+    }
+
+    if (
+      !Number.isFinite(dto.latitude) ||
+      Math.abs(dto.latitude) > 90 ||
+      !Number.isFinite(dto.longitude) ||
+      Math.abs(dto.longitude) > 180
+    ) {
+      throw new BadRequestException('Valid GPS latitude and longitude are required.');
+    }
+
+    const pingDate = dto.timestamp ? new Date(dto.timestamp) : new Date();
+    if (!Number.isFinite(pingDate.getTime())) {
+      throw new BadRequestException('Invalid location timestamp.');
+    }
+    const pingMs = pingDate.getTime();
+    const prevMs = this.lastLocationTimestampBySession.get(session.id) ?? 0;
+    if (pingMs <= prevMs) {
+      return {
+        success: true,
+        accepted: false,
+        reason: 'stale_or_out_of_order_ping',
+        timestamp: pingDate.toISOString(),
+      };
+    }
+
+    const adminUrl = process.env.ADMIN_API_URL?.replace(/\/+$/, '');
+    const secret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!adminUrl || !secret) {
+      throw new ServiceUnavailableException('Live safety telemetry service is not configured.');
+    }
+
+    const res = await fetch(`${adminUrl}/api/internal/sessions/location/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-internal-service-key': secret,
+      },
+      body: JSON.stringify({
+        bookingId: session.bookingId || session.id,
+        userId: customerId,
+        userType: 'CUSTOMER',
+        latitude: dto.latitude,
+        longitude: dto.longitude,
+        accuracy: dto.accuracy,
+        timestamp: pingDate.toISOString(),
+        consentGranted: true,
+        provider: dto.provider || 'gps',
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (res.status === 409) {
+      throw new ConflictException('Location sharing closed because this session is no longer active.');
+    }
+    if (!res.ok) {
+      throw new ServiceUnavailableException('Admin safety map did not accept location update.');
+    }
+
+    this.lastLocationTimestampBySession.set(session.id, pingMs);
+    return {
+      success: true,
+      accepted: true,
+      latitude: dto.latitude,
+      longitude: dto.longitude,
+      accuracy: dto.accuracy ?? null,
+      timestamp: pingDate.toISOString(),
+    };
+  }
+
+  async stopSessionLocation(customerId: string, sessionId: string, reason = 'stopped_by_user') {
+    const session = await this.prisma.customerSession.findFirst({
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+      },
+    });
+    if (!session) throw new NotFoundException('Session not found');
+    const stopped = await this.notifyAdminLocationStop(
+      session.bookingId || session.id,
+      customerId,
+      reason,
+    );
+    return {
+      success: true,
+      stopped: true,
+      adminSynced: stopped,
+      stoppedAt: new Date().toISOString(),
+    };
   }
 
   async listSessionHistory(customerId: string) {
@@ -291,7 +513,7 @@ export class SessionService {
     return {
       passCode: session.passCode,
       status: session.status,
-      bookingRef: session.booking?.bookingRef,
+      bookingRef: resolvePublicBookingRef(session.booking?.bookingRef),
       companionName: session.booking?.companionName,
       venueName: session.booking?.venueName,
       scheduledTime: session.booking?.time,

@@ -105,10 +105,63 @@ describe('AccountService mobile number change', () => {
 });
 
 describe('AccountService reactivation requests', () => {
+  const savedEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...savedEnv };
+    jest.restoreAllMocks();
+  });
+
   it('does not report success while the Admin review path is unavailable', async () => {
+    delete process.env.ADMIN_API_URL;
+    delete process.env.INTERNAL_SERVICE_SECRET;
     const service = new AccountService({} as PrismaService, mockCompanionClient);
 
     await expect(service.submitReactivationRequest({ reason: 'Please review my account.' }))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('forwards reactivation request to Admin S2S and returns pending reference without auto-reactivating', async () => {
+    process.env.ADMIN_API_URL = 'https://admin.example.test';
+    process.env.INTERNAL_SERVICE_SECRET = 'internal-secret';
+    const prisma: any = {
+      customer: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'cust-susp',
+          phone: '+919876543210',
+          accountStatus: 'suspended',
+        }),
+        update: jest.fn(),
+      },
+    };
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        appealId: 'app-cust-1',
+        referenceCode: 'APP-CUST1',
+        status: 'OPEN',
+        createdAt: '2026-12-13T12:00:00Z',
+        message: 'Queued for review.',
+      }),
+    } as Response);
+
+    const service = new AccountService(prisma as PrismaService, mockCompanionClient);
+    const res = await service.submitReactivationRequest({
+      customerId: 'cust-susp',
+      reason: 'I understand the guidelines now.',
+    });
+
+    expect(res).toMatchObject({
+      success: true,
+      referenceCode: 'APP-CUST1',
+      status: 'OPEN',
+    });
+    expect(prisma.customer.update).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://admin.example.test/api/internal/moderation/appeals',
+      expect.objectContaining({ method: 'POST' }),
+    );
   });
 });

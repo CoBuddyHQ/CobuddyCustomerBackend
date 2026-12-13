@@ -42,7 +42,7 @@ export class KycService {
       currentStep = 'DOCUMENT';
     } else if (!selfieSubmitted) {
       currentStep = 'SELFIE';
-    } else if (!livenessSubmitted) {
+    } else if (process.env.ENABLE_KYC_LIVENESS === 'true' && !livenessSubmitted) {
       currentStep = 'LIVENESS';
     } else {
       currentStep = 'PENDING_REVIEW';

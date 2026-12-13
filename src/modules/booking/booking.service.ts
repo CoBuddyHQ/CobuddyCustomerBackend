@@ -13,6 +13,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { ChatService } from '../chat/chat.service';
 import {
+  generateShortBookingRef,
+  isUniqueBookingRefError,
+  resolvePublicBookingRef,
+} from '../../common/utils/booking-ref.util';
+import {
   CreateBookingDto,
   CancelBookingDto,
   DisputeBookingDto,
@@ -25,6 +30,33 @@ import { ACTIVITY_MULTIPLIERS } from '../../common/constants/activity-catalog';
 
 const PLATFORM_FEE_PERCENT = 0.15; // 15% matching adminValues.commission.platformFeePercentage
 const TAX_PERCENT = 0.18; // 18% GST matching adminValues.commission.taxPercentage
+
+const CATEGORY_MULTIPLIERS: Record<string, number> = {
+  cafe_conversation: 1.0,
+  'cafe & conversation': 1.0,
+  'coffee meetups': 1.0,
+  city_walk: 1.2,
+  'city walk & sightseeing': 1.2,
+  'city walk': 1.2,
+  art_culture: 1.2,
+  'art & culture': 1.2,
+  food_experience: 1.0,
+  'food & dining': 1.0,
+  shopping_assistance: 1.0,
+  'shopping & style': 1.0,
+  events: 1.5,
+  'concerts & events': 1.5,
+  business_networking: 1.2,
+  'business networking': 1.2,
+  bookstore: 1.0,
+  'bookstores & co-study': 1.0,
+  'study buddy': 1.0,
+  wellness_walk: 1.0,
+  'parks & wellness walk': 1.0,
+  movies: 1.0,
+  'movies & cinema': 1.0,
+  'movie buffs': 1.0,
+};
 
 @Injectable()
 export class BookingService {
@@ -59,7 +91,12 @@ export class BookingService {
       throw new BadRequestException('Duration must be between 1 and 8 hours.');
     }
     const normalizedAct = (activityId || '').trim();
-    const staticMultiplier = ACTIVITY_MULTIPLIERS[normalizedAct];
+    const normalizedLower = normalizedAct.toLowerCase();
+    const normalizedUnderscore = normalizedLower.replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    const staticMultiplier =
+      ACTIVITY_MULTIPLIERS[normalizedAct] ??
+      CATEGORY_MULTIPLIERS[normalizedLower] ??
+      CATEGORY_MULTIPLIERS[normalizedUnderscore];
     let bundle: any = null;
     let multiplier = staticMultiplier;
 
@@ -71,7 +108,8 @@ export class BookingService {
       const matched = bundle.interests.find(
         (i: any) =>
           i?.id === normalizedAct ||
-          this.extractCityLabel(i?.name).toLowerCase() === normalizedAct.toLowerCase(),
+          String(i?.slug || '').trim().toLowerCase() === normalizedLower ||
+          this.extractCityLabel(i?.name).toLowerCase() === normalizedLower,
       );
       if (matched) {
         const liveMult = Number(matched.multiplier ?? matched.basePriceMultiplier ?? 1);
@@ -92,9 +130,10 @@ export class BookingService {
       );
     }
 
+    let companion: any;
     let hourlyRate: number;
     try {
-      const companion =
+      companion =
         await this.companionClient.getCompanionById(companionId);
       hourlyRate = Number(companion?.hourlyRate);
     } catch {
@@ -105,6 +144,25 @@ export class BookingService {
         'Companion pricing is unavailable. No price was quoted.',
       );
     }
+
+    const matchedService = Array.isArray(companion?.services)
+      ? companion.services.find((s: any) => {
+          const ids = [s?.id, s?.activityId, s?.category, s?.activity]
+            .map((v) => String(v || '').trim().toLowerCase())
+            .filter(Boolean);
+          return ids.includes(normalizedLower) || ids.includes(normalizedUnderscore);
+        })
+      : undefined;
+
+    if (
+      matchedService &&
+      Number.isFinite(Number(matchedService.hourlyRate)) &&
+      Number(matchedService.hourlyRate) > 0
+    ) {
+      hourlyRate = Number(matchedService.hourlyRate);
+      multiplier = 1.0;
+    }
+
     if (!Number.isFinite(hourlyRate) || hourlyRate <= 0) {
       throw new ServiceUnavailableException(
         'Companion has no published price. No price was quoted.',
@@ -212,7 +270,7 @@ export class BookingService {
     };
   }
 
-  private async buildAdminBookingSyncPayload(
+  async buildAdminBookingSyncPayload(
     booking: any,
     status: string,
     options?: {
@@ -222,6 +280,17 @@ export class BookingService {
       cityId?: string;
       cityName?: string;
       customer?: { name?: string | null; phone?: string | null; city?: string | null } | null;
+      sessionId?: string;
+      customerSessionId?: string;
+      companionSessionId?: string;
+      actualStartTime?: string;
+      actualEndTime?: string;
+      eventTimestamp?: string;
+      eventId?: string;
+      actorType?: string;
+      actorId?: string;
+      endedByActorType?: string;
+      endedByActorId?: string;
     },
   ) {
     const [customer, bundle] = await Promise.all([
@@ -301,9 +370,18 @@ export class BookingService {
       options?.endDate ||
       new Date(startDate.getTime() + durationMins * 60 * 1000);
 
+    const resolvedCustomerSessionId =
+      options?.customerSessionId ||
+      (Array.isArray(booking.sessions) && booking.sessions[0]?.id ? booking.sessions[0].id : undefined);
+    const resolvedSessionId =
+      options?.companionSessionId || options?.sessionId || resolvedCustomerSessionId;
+
     return {
       bookingId: booking.id,
       ...(booking.bookingRef ? { bookingRef: booking.bookingRef } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(resolvedCustomerSessionId ? { customerSessionId: resolvedCustomerSessionId } : {}),
+      ...(options?.companionSessionId ? { companionSessionId: options.companionSessionId } : {}),
       ...(booking.customerId ? { customerId: booking.customerId } : {}),
       ...(customer?.name ? { customerName: customer.name } : {}),
       ...(customer?.phone ? { customerPhone: customer.phone } : {}),
@@ -322,6 +400,14 @@ export class BookingService {
       endTime: endDate.toISOString(),
       durationMins,
       status,
+      ...(options?.actualStartTime ? { actualStartTime: options.actualStartTime } : {}),
+      ...(options?.actualEndTime ? { actualEndTime: options.actualEndTime } : {}),
+      ...(options?.eventTimestamp ? { eventTimestamp: options.eventTimestamp } : {}),
+      ...(options?.eventId ? { eventId: options.eventId } : {}),
+      ...(options?.actorType ? { actorType: options.actorType } : {}),
+      ...(options?.actorId ? { actorId: options.actorId } : {}),
+      ...(options?.endedByActorType ? { endedByActorType: options.endedByActorType } : {}),
+      ...(options?.endedByActorId ? { endedByActorId: options.endedByActorId } : {}),
       ...(booking.totalAmount !== undefined ? { bookingAmount: booking.totalAmount } : {}),
       ...(booking.platformFee !== undefined ? { platformFeeAmount: booking.platformFee } : {}),
       ...(booking.baseTotal !== undefined ? { companionNetAmount: booking.baseTotal } : {}),
@@ -345,11 +431,24 @@ export class BookingService {
     }
     const actId = dto.activityId;
     const durationHours = Number(dto.durationHours);
+    this.companionClient?.invalidateCompanionDetailCache?.(dto.companionId);
     const pricing = await this.calculateAuthoritativePricing(
       dto.companionId,
       actId,
       durationHours,
     );
+    if (
+      (dto.quotedTotalAmount !== undefined &&
+        Math.round(pricing.totalAmount) !== Math.round(Number(dto.quotedTotalAmount))) ||
+      (dto.quotedHourlyRate !== undefined &&
+        Math.round(pricing.baseRate) !== Math.round(Number(dto.quotedHourlyRate)))
+    ) {
+      throw new ConflictException({
+        message: `Companion price updated to ₹${Math.round(pricing.baseRate).toLocaleString('en-IN')}/hr (total ₹${Math.round(pricing.totalAmount).toLocaleString('en-IN')}). Please review the updated quote before confirming.`,
+        code: 'PRICE_CHANGED',
+        latestQuote: pricing,
+      });
+    }
     const {
       multiplier,
       baseRate,
@@ -412,10 +511,11 @@ export class BookingService {
       }
     }
 
-    // Double-booking conflict check — return 409 Conflict if companion already booked for overlapping active session
+    // Double-booking conflict check — return 409 Conflict if companion already booked or scheduled unavailable
+    const proposedEnd = new Date(startDate.getTime() + durationHours * 60 * 60 * 1000);
     const enforceConflictCheck =
       liveBundle?.systemConfig?.booking?.overlappingSessionConflictDetection !== false;
-    const conflictingActiveSession = enforceConflictCheck
+    const exactConflict = enforceConflictCheck
       ? await this.prisma.customerBooking.findFirst({
           where: {
             companionId: dto.companionId,
@@ -423,13 +523,64 @@ export class BookingService {
             time: timeStr,
             status: { in: ['accepted', 'confirmed', 'in_progress'] },
           },
+          select: { id: true },
         })
       : null;
 
-    if (conflictingActiveSession) {
+    let hasOverlapConflict = Boolean(exactConflict);
+    if (!hasOverlapConflict && enforceConflictCheck && this.prisma.customerBooking.findMany) {
+      const candidateActive = await this.prisma.customerBooking.findMany({
+        where: {
+          companionId: dto.companionId,
+          status: { in: ['accepted', 'confirmed', 'in_progress'] },
+          date: {
+            gte: new Date(startDate.getTime() - 10 * 60 * 60 * 1000),
+            lt: proposedEnd,
+          },
+        },
+        select: { id: true, date: true, durationHours: true },
+      });
+      hasOverlapConflict = candidateActive.some((b: any) => {
+        const bStart = new Date(b.date).getTime();
+        const bEnd = bStart + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
+        return bStart < proposedEnd.getTime() && bEnd > startDate.getTime();
+      });
+    }
+
+    if (hasOverlapConflict) {
       throw new ConflictException(
         'Companion already has a confirmed session during this time window (409 Conflict)',
       );
+    }
+
+    // Recheck live companion availability schedule & vacation/overrides before creating booking
+    if (this.companionClient?.getCompanionAvailability) {
+      const availRes = await this.companionClient
+        .getCompanionAvailability(dto.companionId, {
+          startDate: dto.date,
+          days: 1,
+          durationHours,
+        })
+        .catch(() => null);
+      const dayEntry = Array.isArray(availRes?.days) ? availRes.days[0] : null;
+      if (dayEntry) {
+        if (['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'].includes(dayEntry.status)) {
+          throw new ConflictException(
+            dayEntry.reason || 'Selected time slot is no longer available.',
+          );
+        }
+        const matchedSlot = Array.isArray(dayEntry.slots)
+          ? dayEntry.slots.find(
+              (s: any) =>
+                String(s.time || '').trim().toUpperCase() === timeStr.trim().toUpperCase(),
+            )
+          : null;
+        if (Array.isArray(dayEntry.slots) && dayEntry.slots.length > 0 && (!matchedSlot || !matchedSlot.available)) {
+          throw new ConflictException(
+            matchedSlot?.reason || 'Selected time slot is no longer available.',
+          );
+        }
+      }
     }
 
     // Idempotency / Double-tap check — if duplicate pending/confirmed booking exists, return it
@@ -457,57 +608,70 @@ export class BookingService {
       };
     }
 
-    const booking = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.customerBooking.create({
-        data: {
-          customerId,
-          companionId: dto.companionId,
-          companionName: dto.companionName,
-          activityId: actId,
-          activityName: activityTitle,
-          activityIcon: dto.activityIcon,
-          venueId: vId,
-          venueName: vName,
-          venueAddress:
-            dto.venueAddress || `${vName}, ${vArea} ${vCity}`.trim(),
-          venueArea: vArea,
-          venueCity: vCity,
-          venueType: vType,
-          safetyAcknowledged: dto.safetyAcknowledged,
-          meetingPoint: vMeeting,
-          landmark: vLandmark,
-          isApproved: vApproved,
-          date: startDate,
-          time: timeStr,
-          durationHours,
-          specialInstructions: dto.specialInstructions,
-          baseRate,
-          durationMultiplier: multiplier,
-          baseTotal,
-          platformFee,
-          taxAmount,
-          totalAmount,
-          status: 'pending',
-        },
-      });
+    let booking: any = null;
+    for (let refAttempt = 0; refAttempt < 5; refAttempt++) {
+      const generatedRef = generateShortBookingRef();
+      try {
+        booking = await this.prisma.$transaction(async (tx) => {
+          const created = await tx.customerBooking.create({
+            data: {
+              bookingRef: generatedRef,
+              customerId,
+              companionId: dto.companionId,
+              companionName: dto.companionName,
+              activityId: actId,
+              activityName: activityTitle,
+              activityIcon: dto.activityIcon,
+              venueId: vId,
+              venueName: vName,
+              venueAddress:
+                dto.venueAddress || `${vName}, ${vArea} ${vCity}`.trim(),
+              venueArea: vArea,
+              venueCity: vCity,
+              venueType: vType,
+              safetyAcknowledged: dto.safetyAcknowledged,
+              meetingPoint: vMeeting,
+              landmark: vLandmark,
+              isApproved: vApproved,
+              date: startDate,
+              time: timeStr,
+              durationHours,
+              specialInstructions: dto.specialInstructions,
+              baseRate,
+              durationMultiplier: multiplier,
+              baseTotal,
+              platformFee,
+              taxAmount,
+              totalAmount,
+              status: 'pending',
+            },
+          });
 
-      // Create notification
-      await tx.customerNotification.create({
-        data: {
-          customerId,
-          title: 'Booking Request Sent',
-          description: `Your request to ${dto.companionName || 'companion'} has been sent.`,
-          category: 'request',
-          icon: 'calendar-clock',
-          iconColor: '#D4AF37',
-          route: 'BookingDetailScreen',
-          stack: 'BookingsTab',
-          routeParams: { bookingId: created.id },
-        },
-      });
+          // Create notification
+          await tx.customerNotification.create({
+            data: {
+              customerId,
+              title: 'Booking Request Sent',
+              description: `Your request (${generatedRef}) to ${dto.companionName || 'companion'} has been sent.`,
+              category: 'request',
+              icon: 'calendar-clock',
+              iconColor: '#D4AF37',
+              route: 'BookingDetailScreen',
+              stack: 'BookingsTab',
+              routeParams: { bookingId: created.id },
+            },
+          });
 
-      return created;
-    });
+          return created;
+        });
+        break;
+      } catch (err) {
+        if (isUniqueBookingRefError(err) && refAttempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
 
     this.logger.log('Booking request and server-calculated price were stored.');
 
@@ -655,10 +819,59 @@ export class BookingService {
       (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
         process.env.NODE_ENV !== 'production') ||
       process.env.ALLOW_SIMULATED_REFUNDS === 'true';
-    if (actualRefundAmount > 0 && !allowSimulatedRefunds) {
-      throw new ServiceUnavailableException(
-        'A payment-provider refund is required but refunds are not configured. The booking was not cancelled and no wallet credit was issued.',
-      );
+
+    let providerRefundId: string | null = null;
+    let refundSourceLabel = 'CoBuddy Wallet';
+    if (actualRefundAmount > 0) {
+      const paidOrder = this.prisma.customerRazorpayOrder?.findFirst
+        ? await this.prisma.customerRazorpayOrder.findFirst({
+            where: { bookingId, customerId, status: 'paid' },
+            orderBy: { updatedAt: 'desc' },
+          })
+        : null;
+      const keyId = process.env.RAZORPAY_KEY_ID;
+      const keySecret = process.env.RAZORPAY_KEY_SECRET;
+      const canIssueProviderRefund =
+        Boolean(paidOrder?.paymentId) &&
+        !String(paidOrder?.paymentId || '').startsWith('pay_sim_') &&
+        Boolean(keyId && keySecret);
+
+      if (canIssueProviderRefund) {
+        try {
+          const rzpRes = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paidOrder!.paymentId!)}/refund`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+              },
+              body: JSON.stringify({
+                amount: Math.round(actualRefundAmount * 100),
+                notes: { bookingId, customerId, reason: dto.reason || 'Customer cancelled' },
+              }),
+              signal: AbortSignal.timeout(12000),
+            },
+          );
+          if (!rzpRes.ok) {
+            throw new Error(`Provider refund failed with HTTP ${rzpRes.status}`);
+          }
+          const refundJson = (await rzpRes.json()) as { id?: string };
+          if (!refundJson?.id) {
+            throw new Error('Payment provider did not return a refund ID.');
+          }
+          providerRefundId = refundJson.id;
+          refundSourceLabel = 'Razorpay';
+        } catch {
+          throw new ServiceUnavailableException(
+            'Payment-provider refund could not be processed. The booking remains active and no fake refund was recorded.',
+          );
+        }
+      } else if (!allowSimulatedRefunds) {
+        throw new ServiceUnavailableException(
+          'A payment-provider refund is required but refunds are not configured. The booking was not cancelled and no wallet credit was issued.',
+        );
+      }
     }
 
     let updated: any;
@@ -677,11 +890,13 @@ export class BookingService {
           where: { bookingId },
           data: { status: 'cancelled' },
         });
-        await tx.customerWallet.upsert({
-          where: { customerId },
-          update: { balance: { increment: actualRefundAmount } },
-          create: { customerId, balance: actualRefundAmount, currency: 'INR' },
-        });
+        if (!providerRefundId) {
+          await tx.customerWallet.upsert({
+            where: { customerId },
+            update: { balance: { increment: actualRefundAmount } },
+            create: { customerId, balance: actualRefundAmount, currency: 'INR' },
+          });
+        }
         await tx.customerTransaction.create({
           data: {
             customerId,
@@ -689,8 +904,10 @@ export class BookingService {
             type: 'refund',
             amount: actualRefundAmount,
             description: `Refund for cancelled booking with ${booking.companionName || 'Companion'} (${refundPercent}% policy)`,
-            paymentSource: 'CoBuddy Wallet',
-            referenceId: `REF_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
+            paymentSource: refundSourceLabel,
+            referenceId:
+              providerRefundId ||
+              `REF_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
             status: 'completed',
           },
         });
@@ -709,8 +926,15 @@ export class BookingService {
 
     // S2S Sync cancellation to Admin & Companion Backends
     if (this.companionClient) {
+      const cancelledAtIso = (updated?.cancelledAt || new Date()).toISOString();
       this.buildAdminBookingSyncPayload(updated, 'cancelled', {
         cancelReason: dto.reason,
+        actualEndTime: cancelledAtIso,
+        eventTimestamp: cancelledAtIso,
+        actorType: 'CUSTOMER',
+        actorId: customerId,
+        endedByActorType: 'CUSTOMER',
+        endedByActorId: customerId,
       })
         .then((syncPayload) => this.companionClient?.syncBookingToAdmin(syncPayload))
         .catch(() => {});
@@ -979,9 +1203,11 @@ export class BookingService {
         activeSession?.status === 'extending' ||
         ['in_progress', 'active', 'ongoing', 'started'].includes(effectiveBookingStatus));
 
+    const publicBookingRef = resolvePublicBookingRef(booking.bookingRef);
+
     return {
       id: booking.id,
-      bookingRef: booking.bookingRef,
+      bookingRef: publicBookingRef,
       companionId: booking.companionId,
       companionName: booking.companionName,
       activity: booking.activityName,
@@ -1016,17 +1242,17 @@ export class BookingService {
         total: booking.totalAmount,
       },
       pricing: {
-        baseRate: booking.baseRate,
-        durationHours: booking.durationHours,
-        baseTotal: booking.baseTotal,
-        platformFee: booking.platformFee,
-        taxAmount: booking.taxAmount,
-        totalAmount: booking.totalAmount,
+        baseRate: booking.baseRate ?? 0,
+        durationHours: booking.durationHours ?? 1,
+        baseTotal: booking.baseTotal ?? 0,
+        platformFee: booking.platformFee ?? 0,
+        taxAmount: booking.taxAmount ?? 0,
+        totalAmount: booking.totalAmount ?? 0,
         formatted: {
-          baseTotal: `₹${booking.baseTotal.toLocaleString('en-IN')}`,
-          platformFee: `₹${booking.platformFee.toLocaleString('en-IN')}`,
-          taxAmount: `₹${booking.taxAmount.toLocaleString('en-IN')}`,
-          totalAmount: `₹${booking.totalAmount.toLocaleString('en-IN')}`,
+          baseTotal: `₹${(booking.baseTotal ?? 0).toLocaleString('en-IN')}`,
+          platformFee: `₹${(booking.platformFee ?? 0).toLocaleString('en-IN')}`,
+          taxAmount: `₹${(booking.taxAmount ?? 0).toLocaleString('en-IN')}`,
+          totalAmount: `₹${(booking.totalAmount ?? 0).toLocaleString('en-IN')}`,
         },
       },
       counterOffer:
@@ -1066,6 +1292,23 @@ export class BookingService {
 
     const status = dto.status.toLowerCase();
     const effectivePassCode = dto.sessionPassCode || dto.passCode;
+    const syncMetaOptions = {
+      sessionId: dto.sessionId,
+      companionSessionId: dto.companionSessionId || dto.sessionId,
+      actualStartTime:
+        dto.startedAt || booking.sessions?.[0]?.checkInTime?.toISOString?.(),
+      actualEndTime:
+        dto.endedAt ||
+        booking.sessions?.[0]?.checkOutTime?.toISOString?.() ||
+        booking.completedAt?.toISOString?.() ||
+        booking.cancelledAt?.toISOString?.(),
+      eventTimestamp: dto.eventTimestamp || dto.endedAt || dto.startedAt,
+      actorType: dto.actorType,
+      actorId: dto.actorId,
+      endedByActorType: dto.endedByActorType,
+      endedByActorId: dto.endedByActorId,
+    };
+
     if (status === booking.status) {
       // Replays must not create duplicate notifications or reset session timestamps.
       // A prior local counter-offer response may have set the booking to accepted
@@ -1143,7 +1386,7 @@ export class BookingService {
         });
       }
       if (this.companionClient) {
-        const syncPayload = await this.buildAdminBookingSyncPayload(booking, status);
+        const syncPayload = await this.buildAdminBookingSyncPayload(booking, status, syncMetaOptions);
         await this.companionClient.syncBookingToAdmin(syncPayload);
       }
       return { success: true, duplicate: true, booking: this.buildBookingResponse(booking) };
@@ -1491,8 +1734,24 @@ export class BookingService {
 
     // S2S Sync to Admin Backend on every status change
     if (this.companionClient) {
-      const syncPayload = await this.buildAdminBookingSyncPayload(updated || booking, status, {
+      const targetBooking = updated || booking;
+      const endedIso =
+        dto.endedAt ||
+        (status === 'completed' ? targetBooking.completedAt?.toISOString?.() : undefined) ||
+        (status === 'cancelled' ? targetBooking.cancelledAt?.toISOString?.() : undefined);
+      const startedIso =
+        dto.startedAt || targetBooking.sessions?.[0]?.checkInTime?.toISOString?.();
+      const syncPayload = await this.buildAdminBookingSyncPayload(targetBooking, status, {
         cancelReason: dto.reason,
+        sessionId: dto.sessionId,
+        companionSessionId: dto.companionSessionId || dto.sessionId,
+        actualStartTime: startedIso,
+        actualEndTime: endedIso,
+        eventTimestamp: dto.eventTimestamp || endedIso || startedIso || new Date().toISOString(),
+        actorType: dto.actorType,
+        actorId: dto.actorId,
+        endedByActorType: dto.endedByActorType,
+        endedByActorId: dto.endedByActorId,
       });
       await this.companionClient
         .syncBookingToAdmin(syncPayload)
@@ -1549,8 +1808,11 @@ export class BookingService {
     const durationMs = (booking.durationHours || 1) * 60 * 60 * 1000;
     const endDate = new Date(startDate.getTime() + durationMs);
 
+    const publicBookingRef = resolvePublicBookingRef(booking.bookingRef);
+
     const payload = {
       bookingId: booking.id,
+      ...(publicBookingRef ? { bookingRef: publicBookingRef } : {}),
       companionId: booking.companionId,
       customerId,
       customerInitials: initials,
@@ -1733,6 +1995,23 @@ export class BookingService {
         'A valid IANA time zone is required for the booking.',
       );
     }
+  }
+
+  async getCustomerIdentity(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { id: true, name: true, accountStatus: true },
+    });
+    if (!customer) {
+      return { id: customerId, name: null, accountType: 'CUSTOMER', found: false, deleted: false };
+    }
+    return {
+      id: customer.id,
+      name: customer.name || null,
+      accountType: 'CUSTOMER',
+      found: true,
+      deleted: customer.accountStatus === 'deleted',
+    };
   }
 
   // ── S2S: Admin Ban / Unban Customer ──

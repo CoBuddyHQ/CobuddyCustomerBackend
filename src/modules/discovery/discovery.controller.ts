@@ -80,8 +80,31 @@ export class DiscoveryController {
   getCompanionDetail(
     @Param('id') id: string,
     @CurrentCustomer() customer: any,
+    @Query('refresh') refresh?: string,
   ) {
-    return this.discoveryService.getCompanionDetail(id, customer?.id);
+    return this.discoveryService.getCompanionDetail(
+      id,
+      customer?.id,
+      refresh === 'true' || refresh === '1',
+    );
+  }
+
+  @Get('companions/:id/availability')
+  @UseGuards(OptionalJwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Get companion published availability and open booking slots' })
+  getCompanionAvailability(
+    @Param('id') id: string,
+    @CurrentCustomer() customer: any,
+    @Query('startDate') startDate?: string,
+    @Query('days') days?: string,
+    @Query('durationHours') durationHours?: string,
+  ) {
+    return this.discoveryService.getCompanionAvailability(id, customer?.id, {
+      startDate,
+      days: days ? Number(days) : undefined,
+      durationHours: durationHours ? Number(durationHours) : undefined,
+    });
   }
 
   @Get('favorites')

@@ -3,6 +3,7 @@ import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { SessionService } from './session.service';
+import { UpdateCustomerSessionLocationDto } from './dto/session-location.dto';
 import { CheckInDto } from './dto/check-in.dto';
 
 @ApiTags('Sessions')
@@ -92,5 +93,21 @@ export class SessionController {
     @Body() body: { sentiment: 'up' | 'down'; tags: string[] },
   ) {
     return this.sessionService.submitFeedback(customer.id, id, body.sentiment, body.tags);
+  }
+
+  @Post(':id/location')
+  @ApiOperation({ summary: 'Send consented live GPS coordinates during active session' })
+  updateLocation(
+    @CurrentCustomer() customer: any,
+    @Param('id') id: string,
+    @Body() body: UpdateCustomerSessionLocationDto,
+  ) {
+    return this.sessionService.updateSessionLocation(customer.id, id, body);
+  }
+
+  @Post(':id/location/stop')
+  @ApiOperation({ summary: 'Stop live GPS sharing for active session' })
+  stopLocation(@CurrentCustomer() customer: any, @Param('id') id: string) {
+    return this.sessionService.stopSessionLocation(customer.id, id);
   }
 }
