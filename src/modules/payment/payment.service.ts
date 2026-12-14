@@ -292,7 +292,7 @@ export class PaymentService {
   }
 
   private async syncConfirmedBookingDownstream(bookingId: string) {
-    await Promise.allSettled([
+    const results = await Promise.allSettled([
       this.companionClient?.syncBookingToAdmin({
         bookingId,
         status: 'confirmed',
@@ -300,6 +300,16 @@ export class PaymentService {
       }),
       this.companionClient?.syncBookingPaymentStatus(bookingId, 'paid'),
     ]);
+    const companionSync = results[1];
+    if (companionSync?.status === 'rejected') {
+      this.logger.warn(
+        `[Payment] Downstream payment sync rejected for booking ${bookingId}: ${companionSync.reason}`,
+      );
+    } else if (companionSync?.status === 'fulfilled' && companionSync.value === false) {
+      this.logger.warn(
+        `[Payment] Downstream payment sync returned false for booking ${bookingId}`,
+      );
+    }
   }
 
   private async bookingPaymentConfirmed(order: CustomerRazorpayOrder) {
@@ -430,6 +440,7 @@ export class PaymentService {
     });
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.paymentStatus === 'completed' && booking.status === 'confirmed') {
+      await this.syncConfirmedBookingDownstream(bookingId);
       return { success: true, message: 'Booking payment is already completed', bookingStatus: 'confirmed' };
     }
     if (booking.status !== 'accepted') {

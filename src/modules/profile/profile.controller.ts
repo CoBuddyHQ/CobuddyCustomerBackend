@@ -6,6 +6,7 @@ import {
   Delete,
   Body,
   Req,
+  Optional,
   UseGuards,
   UseInterceptors,
   UploadedFile,
@@ -13,6 +14,7 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
+import { existsSync, mkdirSync } from 'fs';
 import { randomUUID } from 'crypto';
 import { validateUpload } from '../../common/utils/upload-content.util';
 import { resolveRequestId } from '../../common/utils/request-id.util';
@@ -20,14 +22,41 @@ import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagg
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { ProfileService } from './profile.service';
+import { UploadsService } from '../uploads/uploads.service';
 import { UpdateProfileDto, CompleteOnboardingDto, SubmitLegalConsentDto } from './dto/profile.dto';
+
+function buildProfileMediaOrigin(req: any): string {
+  const configuredBase = (process.env.PUBLIC_MEDIA_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configuredBase) return configuredBase;
+
+  const forwardedHost = req?.headers?.['x-forwarded-host'];
+  const rawHost =
+    typeof forwardedHost === 'string' && forwardedHost.trim()
+      ? forwardedHost.split(',')[0].trim()
+      : req?.get?.('host') || '';
+  if (!rawHost) return '';
+
+  const isLocalHost =
+    /^(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?$/i.test(rawHost) ||
+    /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(rawHost);
+  const protoHeader = req?.headers?.['x-forwarded-proto'];
+  const rawProto =
+    typeof protoHeader === 'string' && protoHeader.trim()
+      ? protoHeader.split(',')[0].trim().toLowerCase()
+      : (req?.protocol || 'https').toLowerCase();
+  const proto = isLocalHost ? rawProto : 'https';
+  return `${proto}://${rawHost}`;
+}
 
 @ApiTags('Profile')
 @ApiBearerAuth('customer-jwt')
 @UseGuards(JwtAuthGuard)
 @Controller('profile')
 export class ProfileController {
-  constructor(private readonly profileService: ProfileService) {}
+  constructor(
+    private readonly profileService: ProfileService,
+    @Optional() private readonly uploadsService?: UploadsService,
+  ) {}
 
   @Get()
   @ApiOperation({ summary: 'Get my profile' })
@@ -105,9 +134,14 @@ export class ProfileController {
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
-        destination: './uploads/profiles',
+        destination: (_req: any, _file: any, cb: any) => {
+          const dir = './uploads/profiles';
+          if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+          cb(null, dir);
+        },
         filename: (req: any, file: any, cb: any) => {
-          const uniqueName = `${randomUUID()}${extname(file.originalname)}`;
+          const ext = extname(file.originalname || '') || '.jpg';
+          const uniqueName = `${randomUUID()}${ext}`;
           cb(null, uniqueName);
         },
       }),
@@ -120,9 +154,23 @@ export class ProfileController {
       limits: { fileSize: 10 * 1024 * 1024 },
     }),
   )
-  uploadPhoto(@CurrentCustomer() customer: any, @UploadedFile() file: any) {
+  async uploadPhoto(@CurrentCustomer() customer: any, @UploadedFile() file: any, @Req() req?: any) {
     validateUpload(file, true);
-    const photoUrl = `/uploads/profiles/${file.filename}`;
+    if (this.uploadsService?.registerFile) {
+      const buffer = this.uploadsService.readDiskBufferSafe(file.path);
+      await this.uploadsService.registerFile(
+        customer.id,
+        file.filename,
+        file.originalname || file.filename,
+        file.mimetype || 'image/jpeg',
+        false,
+        buffer,
+        file.size,
+      );
+    }
+    const relativePath = `/uploads/profiles/${file.filename}`;
+    const origin = buildProfileMediaOrigin(req);
+    const photoUrl = origin ? `${origin}${relativePath}` : relativePath;
     return this.profileService.updatePhoto(customer.id, photoUrl);
   }
 

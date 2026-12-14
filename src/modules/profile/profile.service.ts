@@ -114,7 +114,7 @@ export class ProfileService {
       where: { id: customerId },
       data: { photoUrl },
     });
-    return { photoUrl: customer.photoUrl };
+    return { photoUrl: customer.photoUrl, avatar: customer.photoUrl };
   }
 
   async deletePhoto(customerId: string) {
@@ -501,6 +501,7 @@ export class ProfileService {
       gender: customer.gender,
       city: customer.city,
       photoUrl: customer.photoUrl,
+      avatar: customer.photoUrl,
       interests: customer.interests || [],
       spokenLanguages: customer.spokenLanguages || ['English', 'Hindi'],
       kycStatus: customer.kycStatus,
