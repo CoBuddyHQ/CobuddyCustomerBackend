@@ -25,6 +25,7 @@ describe('Customer AuthService OTP delivery and QA authorization', () => {
   beforeEach(() => {
     process.env = { ...originalEnv, NODE_ENV: 'test', OTP_TEST_BYPASS_ENABLED: 'false' };
     delete process.env.OTP_TEST_ALLOWED_PHONES;
+    delete process.env.MSG91_AUTHKEY;
     prisma = makePrisma();
     service = new AuthService(
       prisma as unknown as PrismaService,
@@ -130,5 +131,59 @@ describe('Customer AuthService OTP delivery and QA authorization', () => {
     if (state === 'locked') challenge.attempts = 100;
     await expect(service.verifyOtp({ phone: testPhone, otp: QA_TEST_OTP })).rejects.toBeInstanceOf(BadRequestException);
     expect(prisma.customer.findUnique).not.toHaveBeenCalled();
+  });
+
+  describe('MSG91 widget verification with selective QA bypass', () => {
+    const fetchSpy = jest.fn();
+    beforeEach(() => {
+      global.fetch = fetchSpy as any;
+      fetchSpy.mockReset();
+    });
+
+    it('returns otpChannel=msg91_widget for non-bypass phone when MSG91_AUTHKEY is set', async () => {
+      process.env.MSG91_AUTHKEY = 'test-msg91-key';
+      const res = await service.sendOtp({ phone: '+919999888877' });
+      expect(res).toMatchObject({ otpChannel: 'msg91_widget' });
+      expect(prisma.customerOtp.create).not.toHaveBeenCalled();
+    });
+
+    it('keeps otpChannel=bypass with 123456 for allowlisted test phone even when MSG91_AUTHKEY is set', async () => {
+      process.env.MSG91_AUTHKEY = 'test-msg91-key';
+      enableQa();
+      const res = await service.sendOtp({ phone: testPhone });
+      expect(res).toMatchObject({ otpChannel: 'bypass' });
+      expect(prisma.customerOtp.create).toHaveBeenCalled();
+    });
+
+    it('verifies msg91AccessToken against MSG91 verifyAccessToken endpoint and issues JWT session', async () => {
+      process.env.MSG91_AUTHKEY = 'test-msg91-key';
+      fetchSpy.mockResolvedValue({
+        ok: true,
+        json: async () => ({ type: 'success', message: '919876543210' }),
+      });
+
+      const res = await service.verifyOtp({ phone: testPhone, msg91AccessToken: 'msg91-jwt-123' });
+      expect(res).toMatchObject({ accessToken: 'local-test-token', isNewCustomer: false });
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://control.msg91.com/api/v5/widget/verifyAccessToken',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ authkey: 'test-msg91-key', 'access-token': 'msg91-jwt-123' }),
+        }),
+      );
+    });
+
+    it('rejects invalid msg91AccessToken from MSG91 verifyAccessToken without creating session', async () => {
+      process.env.MSG91_AUTHKEY = 'test-msg91-key';
+      fetchSpy.mockResolvedValue({
+        ok: true,
+        json: async () => ({ type: 'error', message: 'Token invalid or expired' }),
+      });
+
+      await expect(
+        service.verifyOtp({ phone: testPhone, msg91AccessToken: 'bad-token' }),
+      ).rejects.toBeInstanceOf(UnauthorizedException);
+      expect(prisma.customer.findUnique).not.toHaveBeenCalled();
+    });
   });
 });

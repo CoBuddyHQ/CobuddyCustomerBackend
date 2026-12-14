@@ -19,11 +19,16 @@ export class VerifyOtpDto {
   @IsNotEmpty()
   phone: string;
 
-  @ApiProperty({ example: '123456' })
+  @ApiProperty({ example: '123456', required: false })
   @IsString()
-  @IsNotEmpty()
+  @IsOptional()
   @Length(6, 8)
-  otp: string;
+  otp?: string;
+
+  @ApiProperty({ required: false, description: 'MSG91 widget verified access token' })
+  @IsString()
+  @IsOptional()
+  msg91AccessToken?: string;
 }
 
 export class RefreshTokenDto {

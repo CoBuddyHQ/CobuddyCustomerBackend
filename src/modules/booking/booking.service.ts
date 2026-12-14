@@ -1997,6 +1997,22 @@ export class BookingService {
     }
   }
 
+  async getInternalPaymentStatus(bookingId: string) {
+    const booking = await this.prisma.customerBooking.findUnique({
+      where: { id: bookingId },
+      select: { id: true, status: true, paymentStatus: true },
+    });
+    if (!booking) {
+      return { bookingId, found: false, status: null, paymentStatus: null };
+    }
+    return {
+      bookingId: booking.id,
+      found: true,
+      status: booking.status,
+      paymentStatus: booking.paymentStatus,
+    };
+  }
+
   async getCustomerIdentity(customerId: string) {
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },

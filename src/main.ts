@@ -79,7 +79,15 @@ async function bootstrap() {
   app.use('/uploads/public/:filename', async (req: any, res: any, next: any) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     try {
-      await uploadsService.streamPublicFile(req.params.filename, res);
+      await uploadsService.streamPublicFile(req.params.filename, res, 'public');
+    } catch {
+      next();
+    }
+  });
+  app.use('/uploads/profiles/:filename', async (req: any, res: any, next: any) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    try {
+      await uploadsService.streamPublicFile(req.params.filename, res, 'profiles');
     } catch {
       next();
     }

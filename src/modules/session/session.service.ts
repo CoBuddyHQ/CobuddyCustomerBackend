@@ -23,28 +23,56 @@ export class SessionService {
     @Optional() private bookingService?: BookingService,
   ) {}
 
+  private isTerminalBookingStatus(status?: string | null): boolean {
+    return ['completed', 'cancelled', 'expired', 'declined', 'no_show'].includes(
+      String(status || '').toLowerCase(),
+    );
+  }
+
+  private normalizeSessionStatus(session: any): string {
+    const raw = String(session?.status || '').toLowerCase();
+    const bookingStatus = String(session?.booking?.status || '').toLowerCase();
+    if (bookingStatus === 'completed' || session?.checkOutTime) {
+      return 'completed';
+    }
+    if (['cancelled', 'expired', 'declined', 'no_show'].includes(bookingStatus)) {
+      return bookingStatus === 'no_show' ? 'no_show' : 'cancelled';
+    }
+    if (raw === 'in_progress' || raw === 'started') {
+      return 'active';
+    }
+    return raw || 'pending';
+  }
+
   // Maps raw session to the frontend Session interface
   private toSessionResponse(session: any) {
     const publicBookingRef = resolvePublicBookingRef(session.booking?.bookingRef);
+    const effectiveStatus = this.normalizeSessionStatus(session);
     const sanitizedBooking = session.booking
       ? {
           ...session.booking,
           bookingRef: publicBookingRef,
         }
       : null;
+    const rawDuration =
+      session.totalMinutes ??
+      (session.booking?.durationHours ? Math.round(Number(session.booking.durationHours) * 60) : 60);
+    const durationMinutes = Number.isFinite(Number(rawDuration)) && Number(rawDuration) > 0
+      ? Number(rawDuration)
+      : 60;
     return {
       id: session.id,
       bookingId: session.bookingId,
       bookingRef: publicBookingRef,
       companionId: session.companionId,
       customerId: session.customerId,
-      status: session.status,
+      status: effectiveStatus,
       startedAt: (session.checkInTime || session.createdAt)?.toISOString() ?? new Date().toISOString(),
       endedAt: session.checkOutTime?.toISOString() ?? null,
-      durationMinutes: session.totalMinutes ?? (session.booking?.durationHours ? Math.round(Number(session.booking.durationHours) * 60) : 60),
+      durationMinutes,
       extensionMinutes: session.extensionMinutes ?? 0,
       passCode: session.passCode ?? null,
-      checkedIn: ['checked_in', 'active', 'extending', 'completed'].includes(session.status),
+      checkedIn: ['checked_in', 'active', 'extending', 'completed'].includes(effectiveStatus),
       tipAmount: session.tipAmount ?? 0,
       companionName: session.booking?.companionName || 'Companion',
       createdAt: session.createdAt?.toISOString(),
@@ -52,17 +80,107 @@ export class SessionService {
     };
   }
 
+  private async reconcileStaleSession(session: any, targetStatus: 'completed' | 'cancelled', closeBooking: boolean): Promise<void> {
+    const endedAt = session?.booking?.completedAt || session?.booking?.cancelledAt || new Date();
+    try {
+      await this.prisma.customerSession.updateMany?.({
+        where: { id: session.id },
+        data: {
+          status: targetStatus,
+          ...(targetStatus === 'completed' ? { checkOutTime: endedAt } : {}),
+        },
+      });
+    } catch {
+      // Ignore reconciliation write errors on mocked/transient DB calls
+    }
+    if (closeBooking && session?.bookingId) {
+      try {
+        await this.prisma.customerBooking?.updateMany?.({
+          where: {
+            id: session.bookingId,
+            status: { notIn: ['completed', 'cancelled', 'expired', 'declined'] },
+          },
+          data: {
+            status: targetStatus,
+            ...(targetStatus === 'completed' ? { completedAt: endedAt } : { cancelledAt: endedAt }),
+          },
+        });
+      } catch {
+        // Ignore booking reconciliation errors
+      }
+    }
+  }
+
   async getCurrentSession(customerId: string) {
-    const active = await this.prisma.customerSession.findFirst({
-      where: {
-        customerId,
-        status: { in: ['checked_in', 'active', 'extending'] },
-      },
-      include: { booking: true },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (!active) return null;
-    return this.toSessionResponse(active);
+    const candidates = this.prisma.customerSession.findMany
+      ? await this.prisma.customerSession.findMany({
+          where: {
+            customerId,
+            status: { in: ['checked_in', 'active', 'extending'] },
+            checkOutTime: null,
+          },
+          include: { booking: true },
+          orderBy: { createdAt: 'desc' },
+          take: 10,
+        })
+      : await this.prisma.customerSession
+          .findFirst({
+            where: {
+              customerId,
+              status: { in: ['checked_in', 'active', 'extending'] },
+            },
+            include: { booking: true },
+            orderBy: { createdAt: 'desc' },
+          })
+          .then((row: any) => (row ? [row] : []));
+
+    const nowMs = Date.now();
+    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
+    let firstValid: any = null;
+
+    for (const candidate of candidates) {
+      const bookingStatus = String(candidate?.booking?.status || '').toLowerCase();
+      if (this.isTerminalBookingStatus(bookingStatus)) {
+        const reconciledStatus = bookingStatus === 'completed' ? 'completed' : 'cancelled';
+        await this.reconcileStaleSession(candidate, reconciledStatus, false);
+        continue;
+      }
+
+      const rawStatus = String(candidate?.status || '').toLowerCase();
+      const startedMs = new Date(candidate?.checkInTime || candidate?.createdAt || 0).getTime();
+      const durationMins = Number(
+        candidate?.totalMinutes ??
+          (candidate?.booking?.durationHours ? Math.round(Number(candidate.booking.durationHours) * 60) : 60),
+      );
+      const extMins = Number(candidate?.extensionMinutes ?? 0);
+
+      if (rawStatus === 'checked_in' && Number.isFinite(startedMs) && startedMs > 0) {
+        if (nowMs - startedMs > STALE_ABANDONED_MS) {
+          await this.reconcileStaleSession(candidate, 'cancelled', false);
+          continue;
+        }
+      }
+
+      if (
+        ['active', 'extending', 'in_progress', 'started'].includes(rawStatus) &&
+        Number.isFinite(startedMs) &&
+        startedMs > 0 &&
+        Number.isFinite(durationMins) &&
+        durationMins > 0
+      ) {
+        const scheduledEndMs = startedMs + (durationMins + Math.max(0, extMins)) * 60_000;
+        if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
+          await this.reconcileStaleSession(candidate, 'completed', true);
+          continue;
+        }
+      }
+
+      if (!firstValid) {
+        firstValid = this.toSessionResponse(candidate);
+      }
+    }
+
+    return firstValid;
   }
 
   async getSessionForBooking(customerId: string, bookingId: string) {
@@ -76,8 +194,12 @@ export class SessionService {
 
   async getSessionById(customerId: string, sessionId: string) {
     const session = await this.prisma.customerSession.findFirst({
-      where: { id: sessionId, customerId },
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+      },
       include: { booking: true },
+      orderBy: { createdAt: 'desc' },
     });
     if (!session) throw new NotFoundException('Session not found');
     return this.toSessionResponse(session);

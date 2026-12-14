@@ -19,6 +19,7 @@ import {
   isTestPhoneAllowlisted,
   isTestOtpAllowed,
 } from '../../common/utils/otp-test.util';
+import { verifyMsg91AccessToken } from '../../common/utils/msg91.util';
 
 @Injectable()
 export class AuthService {
@@ -38,77 +39,93 @@ export class AuthService {
     }
 
     const isAllowlisted = isTestPhoneAllowlisted(phone);
-    let otp: string;
+    const msg91Configured = Boolean(process.env.MSG91_AUTHKEY?.trim());
 
     if (isAllowlisted) {
-      otp = QA_TEST_OTP;
-    } else {
-      throw new ServiceUnavailableException(
-        'SMS OTP delivery is unavailable because no SMS sender is integrated. Please contact support.',
+      const otp = QA_TEST_OTP;
+      const expiresAt = new Date(
+        Date.now() + (parseInt(process.env.OTP_EXPIRES_IN_MINUTES ?? '10') * 60 * 1000),
       );
+
+      // Delete existing OTPs for this phone
+      await this.prisma.customerOtp.deleteMany({ where: { phone } });
+
+      // Create new OTP
+      await this.prisma.customerOtp.create({
+        data: { phone, otp: await bcrypt.hash(otp, 10), expiresAt },
+      });
+
+      return {
+        message: 'QA test OTP prepared; no SMS was sent.',
+        otpChannel: 'bypass' as const,
+      };
     }
 
-    const expiresAt = new Date(
-      Date.now() + (parseInt(process.env.OTP_EXPIRES_IN_MINUTES ?? '10') * 60 * 1000),
+    if (msg91Configured) {
+      return {
+        message: 'MSG91 OTP widget enabled for SMS verification.',
+        otpChannel: 'msg91_widget' as const,
+      };
+    }
+
+    throw new ServiceUnavailableException(
+      'SMS OTP delivery is unavailable because no SMS sender is integrated. Please contact support.',
     );
-
-    // Delete existing OTPs for this phone
-    await this.prisma.customerOtp.deleteMany({ where: { phone } });
-
-    // Create new OTP
-    await this.prisma.customerOtp.create({
-      data: { phone, otp: await bcrypt.hash(otp, 10), expiresAt },
-    });
-
-    return {
-      message: 'QA test OTP prepared; no SMS was sent.',
-    };
   }
 
   // ── VERIFY OTP ────────────────────────────────────────────────────────────
   async verifyOtp(dto: VerifyOtpDto, deviceInfo?: string, ipAddress?: string) {
-    const { phone, otp } = dto;
+    const { phone, otp, msg91AccessToken } = dto;
 
-    const otpRecord = await this.prisma.customerOtp.findFirst({
-      where: { phone },
-      orderBy: { createdAt: 'desc' },
-    });
+    if (msg91AccessToken && msg91AccessToken.trim()) {
+      await verifyMsg91AccessToken(msg91AccessToken.trim(), phone);
+    } else {
+      const otpCode = (otp || '').trim();
+      if (!otpCode) {
+        throw new BadRequestException('OTP code or verification token is required.');
+      }
 
-    if (!otpRecord) {
-      throw new BadRequestException('OTP not found. Please request a new one.');
-    }
-
-    if (otpRecord.expiresAt < new Date()) {
-      await this.prisma.customerOtp.delete({ where: { id: otpRecord.id } });
-      throw new BadRequestException('OTP has expired. Please request a new one.');
-    }
-
-    const maxAttempts = parseInt(process.env.OTP_MAX_ATTEMPTS ?? '5');
-    if (otpRecord.attempts >= maxAttempts) {
-      throw new BadRequestException('Too many failed attempts. Please request a new OTP.');
-    }
-
-    // Fixed test OTP check: allow QA test OTP if flag enabled and phone is in allowlist
-    const isTestOtp = isReservedTestOtp(otp);
-    const isStoredHash = otpRecord.otp.startsWith('$2');
-    const matchesStoredOtp = isTestOtp
-      ? false
-      : isStoredHash
-        ? await bcrypt.compare(otp, otpRecord.otp).catch(() => false)
-        : otpRecord.otp === otp;
-    const isValid = isTestOtp
-      ? isTestOtpAllowed(phone, otp)
-      : matchesStoredOtp;
-    if (!isValid) {
-      await this.prisma.customerOtp.update({
-        where: { id: otpRecord.id },
-        data: { attempts: { increment: 1 } },
+      const otpRecord = await this.prisma.customerOtp.findFirst({
+        where: { phone },
+        orderBy: { createdAt: 'desc' },
       });
-      throw new UnauthorizedException('Invalid OTP');
-    }
 
-    // OTP verified — single use deletion
-    await this.prisma.customerOtp.delete({ where: { id: otpRecord.id } });
+      if (!otpRecord) {
+        throw new BadRequestException('OTP not found. Please request a new one.');
+      }
+
+      if (otpRecord.expiresAt < new Date()) {
+        await this.prisma.customerOtp.delete({ where: { id: otpRecord.id } });
+        throw new BadRequestException('OTP has expired. Please request a new one.');
+      }
+
+      const maxAttempts = parseInt(process.env.OTP_MAX_ATTEMPTS ?? '5');
+      if (otpRecord.attempts >= maxAttempts) {
+        throw new BadRequestException('Too many failed attempts. Please request a new OTP.');
+      }
+
+      // Fixed test OTP check: allow QA test OTP if flag enabled and phone is in allowlist
+      const isTestOtp = isReservedTestOtp(otpCode);
+      const isStoredHash = otpRecord.otp.startsWith('$2');
+      const matchesStoredOtp = isTestOtp
+        ? false
+        : isStoredHash
+          ? await bcrypt.compare(otpCode, otpRecord.otp).catch(() => false)
+          : otpRecord.otp === otpCode;
+      const isValid = isTestOtp
+        ? isTestOtpAllowed(phone, otpCode)
+        : matchesStoredOtp;
+      if (!isValid) {
+        await this.prisma.customerOtp.update({
+          where: { id: otpRecord.id },
+          data: { attempts: { increment: 1 } },
+        });
+        throw new UnauthorizedException('Invalid OTP');
+      }
+
+      // OTP verified — single use deletion
+      await this.prisma.customerOtp.delete({ where: { id: otpRecord.id } });
+    }
 
 
     // Find or create customer

@@ -74,13 +74,13 @@ export class UploadsService {
   /**
    * Stream a public upload — checks local disk first and falls back to PostgreSQL blob storage.
    */
-  async streamPublicFile(filename: string, res: Response): Promise<void> {
+  async streamPublicFile(filename: string, res: Response, subdir: 'public' | 'profiles' = 'public'): Promise<void> {
     const sanitizedFilename = (filename || '').replace(/[^a-zA-Z0-9.\-_]/g, '');
     if (!sanitizedFilename) {
       throw new NotFoundException('Invalid filename');
     }
 
-    const filePath = join(process.cwd(), 'uploads', 'public', sanitizedFilename);
+    const filePath = join(process.cwd(), 'uploads', subdir, sanitizedFilename);
     const record = await this.prisma.customerUpload
       .findUnique({ where: { filename: sanitizedFilename } })
       .catch(() => null);

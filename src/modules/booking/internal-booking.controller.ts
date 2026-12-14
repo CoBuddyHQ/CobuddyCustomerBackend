@@ -39,6 +39,14 @@ export class InternalBookingController {
     return this.bookingService.handleInternalStatusUpdate(bookingId, dto);
   }
 
+  @Get(':id/payment-status')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S endpoint for companion backend to verify authoritative booking payment status' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true, description: 'Internal S2S secret' })
+  async getBookingPaymentStatus(@Param('id') bookingId: string) {
+    return this.bookingService.getInternalPaymentStatus(bookingId);
+  }
+
   @Get('customers/:id/identity')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Internal S2S endpoint from Admin to resolve customer name and status' })
