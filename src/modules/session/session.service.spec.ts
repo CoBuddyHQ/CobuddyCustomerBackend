@@ -1,4 +1,4 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SessionService } from './session.service';
 
@@ -79,7 +79,14 @@ describe('SessionService', () => {
       customerBooking: { update: jest.fn() },
     };
     const prisma = {
-      customerBooking: { findFirst: jest.fn().mockResolvedValue({ id: 'booking-1', durationHours: 2 }) },
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'booking-1',
+          status: 'confirmed',
+          paymentStatus: 'completed',
+          durationHours: 2,
+        }),
+      },
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) => callback(tx)),
     };
     const service = new SessionService(prisma as unknown as PrismaService);
@@ -105,7 +112,14 @@ describe('SessionService', () => {
       customerBooking: { update: jest.fn().mockResolvedValue({}) },
     };
     const prisma = {
-      customerBooking: { findFirst: jest.fn().mockResolvedValue({ id: 'booking-1', durationHours: 2 }) },
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'booking-1',
+          status: 'confirmed',
+          paymentStatus: 'completed',
+          durationHours: 2,
+        }),
+      },
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) => callback(tx)),
     };
     const service = new SessionService(prisma as unknown as PrismaService);
@@ -117,10 +131,26 @@ describe('SessionService', () => {
       where: { id: 'session-1' },
       data: expect.not.objectContaining({ passCode: expect.anything() }),
     }));
-    expect(tx.customerBooking.update).toHaveBeenCalledWith({
-      where: { id: 'booking-1' },
-      data: { status: 'in_progress' },
-    });
+    expect(tx.customerBooking.update).not.toHaveBeenCalled();
+  });
+
+  it('rejects check-in on an unpaid accepted booking without starting anything', async () => {
+    const prisma = {
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'booking-unpaid',
+          status: 'accepted',
+          paymentStatus: 'pending',
+          durationHours: 2,
+        }),
+      },
+      $transaction: jest.fn(),
+    };
+    const service = new SessionService(prisma as unknown as PrismaService);
+
+    await expect(service.checkIn('customer-1', 'booking-unpaid'))
+      .rejects.toBeInstanceOf(BadRequestException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 
   it('returns an already checked-in session without changing its pass code', async () => {
@@ -130,7 +160,14 @@ describe('SessionService', () => {
       customerBooking: { update: jest.fn() },
     };
     const prisma = {
-      customerBooking: { findFirst: jest.fn().mockResolvedValue({ id: 'booking-1', durationHours: 1 }) },
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'booking-1',
+          status: 'confirmed',
+          paymentStatus: 'completed',
+          durationHours: 1,
+        }),
+      },
       $transaction: jest.fn((callback: (transaction: typeof tx) => unknown) => callback(tx)),
     };
     const service = new SessionService(prisma as unknown as PrismaService);
