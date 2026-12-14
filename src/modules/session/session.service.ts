@@ -217,7 +217,7 @@ export class SessionService {
       include: { booking: true },
     });
     if (!session) throw new NotFoundException('Session not found');
-    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+    if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('Only an active session can be extended.');
     }
 
@@ -289,7 +289,7 @@ export class SessionService {
     });
     if (!session) throw new NotFoundException('Session not found');
     if (session.status === 'completed') return this.toSessionResponse(session);
-    if (!['checked_in', 'active', 'extending'].includes(session.status)) {
+    if (!['active', 'extending'].includes(session.status)) {
       throw new BadRequestException('Only an active session can be ended.');
     }
     if (!session.bookingId || !this.companionClient) {
