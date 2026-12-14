@@ -45,10 +45,10 @@ export class VerifyPaymentDto {
   razorpayPaymentId?: string;
 
   @IsOptional()
-  @Matches(/^[a-fA-F0-9]{64}$/)
+  @Matches(/^(?:[a-fA-F0-9]{64}|simulated_signature)$/)
   razorpay_signature?: string;
 
   @IsOptional()
-  @Matches(/^[a-fA-F0-9]{64}$/)
+  @Matches(/^(?:[a-fA-F0-9]{64}|simulated_signature)$/)
   razorpaySignature?: string;
 }

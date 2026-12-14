@@ -7,12 +7,12 @@ import {
   Query,
   UseGuards,
   Headers,
-  Header,
   Req,
+  Res,
   BadRequestException,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
@@ -96,13 +96,14 @@ export class PaymentController {
   }
 
   @Get('checkout/:orderId')
-  @Header('Content-Type', 'text/html; charset=utf-8')
   @ApiOperation({ summary: 'Render signed Razorpay Standard Checkout page' })
-  renderCheckout(
+  async renderCheckout(
     @Param('orderId') orderId: string,
     @Query('token') token: string,
+    @Res() res: Response,
   ) {
-    return this.paymentService.renderHostedCheckoutHtml(orderId, token || '');
+    const html = await this.paymentService.renderHostedCheckoutHtml(orderId, token || '');
+    return res.type('text/html; charset=utf-8').send(html);
   }
 
   @Post('checkout/:orderId/verify')

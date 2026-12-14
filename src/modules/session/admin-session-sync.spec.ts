@@ -7,7 +7,7 @@ describe('Customer Backend Admin Session Sync & Identity Contracts', () => {
     jest.restoreAllMocks();
   });
 
-  it('syncs check-in to Admin with customerSessionId, actualStartTime, and CUSTOMER actor', async () => {
+  it('keeps booking status confirmed and does not sync active to Admin on Customer check-in alone', async () => {
     const startedAt = new Date('2026-12-12T12:15:00.000Z');
     const existingSession = {
       id: 'cust-sess-1',
@@ -28,6 +28,8 @@ describe('Customer Backend Admin Session Sync & Identity Contracts', () => {
         companionId: 'companion-1',
         companionName: 'Riya',
         city: 'Mumbai',
+        status: 'confirmed',
+        paymentStatus: 'completed',
         date: new Date('2026-12-12T12:00:00.000Z'),
         durationHours: 2,
       },
@@ -52,21 +54,7 @@ describe('Customer Backend Admin Session Sync & Identity Contracts', () => {
       syncBookingToAdmin: jest.fn().mockResolvedValue({ synced: true }),
     };
     const bookingService: any = {
-      buildAdminBookingSyncPayload: jest.fn().mockResolvedValue({
-        bookingId: 'booking-1',
-        bookingRef: 'BK-CUST-1',
-        status: 'active',
-        customerId: 'customer-1',
-        customerName: 'Aarav',
-        companionId: 'companion-1',
-        companionName: 'Riya',
-        cityName: 'Mumbai',
-        sessionId: 'cust-sess-1',
-        customerSessionId: 'cust-sess-1',
-        actualStartTime: startedAt.toISOString(),
-        actorType: 'CUSTOMER',
-        actorId: 'customer-1',
-      }),
+      buildAdminBookingSyncPayload: jest.fn(),
     };
 
     const service = new SessionService(
@@ -75,30 +63,13 @@ describe('Customer Backend Admin Session Sync & Identity Contracts', () => {
       bookingService,
     );
 
-    await service.checkIn('customer-1', 'booking-1');
+    const res = await service.checkIn('customer-1', 'booking-1');
     await new Promise((r) => setTimeout(r, 10));
 
-    expect(bookingService.buildAdminBookingSyncPayload).toHaveBeenCalledWith(
-      expect.objectContaining({
-        id: 'booking-1',
-        sessions: expect.arrayContaining([
-          expect.objectContaining({ id: 'cust-sess-1', status: 'checked_in' }),
-        ]),
-      }),
-      'in_progress',
-      expect.objectContaining({
-        customerSessionId: 'cust-sess-1',
-        actorType: 'CUSTOMER',
-        actorId: 'customer-1',
-      }),
-    );
-    expect(companionClient.syncBookingToAdmin).toHaveBeenCalledWith(
-      expect.objectContaining({
-        bookingId: 'booking-1',
-        status: 'active',
-        actorType: 'CUSTOMER',
-      }),
-    );
+    expect(res).toMatchObject({ status: 'checked_in', passCode: '123456' });
+    expect(tx.customerBooking.update).not.toHaveBeenCalled();
+    expect(bookingService.buildAdminBookingSyncPayload).not.toHaveBeenCalled();
+    expect(companionClient.syncBookingToAdmin).not.toHaveBeenCalled();
   });
 
   it('syncs Customer endSession with full authoritative booking snapshot and CUSTOMER endedBy attribution', async () => {

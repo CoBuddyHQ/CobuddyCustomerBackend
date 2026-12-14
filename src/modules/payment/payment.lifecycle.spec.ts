@@ -1,7 +1,14 @@
 import * as crypto from 'crypto';
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  ServiceUnavailableException,
+  ValidationPipe,
+} from '@nestjs/common';
+import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
 import { BookingService } from '../booking/booking.service';
+import { VerifyPaymentDto } from './dto/payment.dto';
 
 describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale price, Razorpay refund)', () => {
   const prevEnv = { ...process.env };
@@ -219,5 +226,69 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
       }),
     );
     fetchOk.mockRestore();
+  });
+
+  it('validates VerifyPaymentDto simulated signatures in non-production and rejects forged signatures', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    const meta = { type: 'body' as const, metatype: VerifyPaymentDto };
+
+    await expect(
+      pipe.transform(
+        {
+          razorpay_order_id: 'order_sim_123456',
+          razorpay_payment_id: 'pay_sim_123456',
+          razorpay_signature: 'simulated_signature',
+        },
+        meta,
+      ),
+    ).resolves.toMatchObject({
+      razorpay_order_id: 'order_sim_123456',
+      razorpay_signature: 'simulated_signature',
+    });
+
+    await expect(
+      pipe.transform(
+        {
+          razorpay_order_id: 'order_live_123',
+          razorpay_payment_id: 'pay_live_123',
+          razorpay_signature: 'not-a-valid-hex-signature',
+        },
+        meta,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('blocks simulated signatures and direct confirmation bypasses when NODE_ENV is production', async () => {
+    process.env.NODE_ENV = 'production';
+    const prisma: any = {
+      customerBooking: { findFirst: jest.fn() },
+      customerRazorpayOrder: { findUnique: jest.fn() },
+    };
+    const service = new PaymentService(prisma);
+
+    await expect(service.confirmBookingPayment('cust-1', 'bk-1')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(
+      service.verifyPayment('cust-1', {
+        razorpay_order_id: 'order_sim_123',
+        razorpay_payment_id: 'pay_sim_123',
+        razorpay_signature: 'simulated_signature',
+      }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.customerBooking.findFirst).not.toHaveBeenCalled();
+    expect(prisma.customerRazorpayOrder.findUnique).not.toHaveBeenCalled();
+  });
+
+  it('sends raw text/html response from PaymentController.renderCheckout without JSON wrapping', async () => {
+    const html = '<!doctype html><html><body>Checkout</body></html>';
+    const paymentService = { renderHostedCheckoutHtml: jest.fn().mockResolvedValue(html) };
+    const controller = new PaymentController(paymentService as unknown as PaymentService);
+    const send = jest.fn().mockReturnValue('sent');
+    const type = jest.fn().mockReturnValue({ send });
+
+    const out = await controller.renderCheckout('order_1', 'tok_1', { type } as any);
+    expect(paymentService.renderHostedCheckoutHtml).toHaveBeenCalledWith('order_1', 'tok_1');
+    expect(type).toHaveBeenCalledWith('text/html; charset=utf-8');
+    expect(send).toHaveBeenCalledWith(html);
+    expect(out).toBe('sent');
   });
 });

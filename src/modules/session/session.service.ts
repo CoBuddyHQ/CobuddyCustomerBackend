@@ -144,7 +144,10 @@ export class SessionService {
     const booking = await this.prisma.customerBooking.findFirst({
       where: { id: bookingId, customerId, status: { in: ['accepted', 'confirmed', 'in_progress'] } },
     });
-    if (!booking) throw new NotFoundException('No accepted booking found for check-in');
+    if (!booking) throw new NotFoundException('No confirmed booking found for check-in');
+    if (booking.paymentStatus !== 'completed' || booking.status === 'accepted') {
+      throw new BadRequestException('Complete booking payment before venue check-in');
+    }
 
     const durationMins = Math.round(Number(booking.durationHours || 1) * 60);
     const session = await this.prisma.$transaction(async (tx) => {
@@ -174,21 +177,11 @@ export class SessionService {
         },
         include: { booking: true },
       });
-      await tx.customerBooking.update({
-        where: { id: bookingId },
-        data: { status: 'in_progress' },
-      });
       return updated;
     });
 
-    const startIso = (session.checkInTime || new Date()).toISOString();
-    this.syncSessionTransitionToAdmin(session.booking || booking, session, 'in_progress', {
-      actualStartTime: startIso,
-      eventTimestamp: startIso,
-      actorType: 'CUSTOMER',
-      actorId: customerId,
-    }).catch(() => {});
-
+    // Do not promote booking status to 'in_progress' or Admin status to 'active' on check-in alone;
+    // Companion Backend pass-code verification authorizes session activation and emits the live sync.
     return this.toSessionResponse(session);
   }
 
