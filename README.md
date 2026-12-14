@@ -343,4 +343,13 @@ npm run test:cov
 # Run linter
 npm run lint
 ```
-* **Current Test Suite**: 22 passed suites, **143 / 143 tests passing (100%)**.
+* **Current Test Suite**: Latest PR `#11` merged & deployed to Azure (`be9fa03`). `npm run build` exits `0`, `tsc --noEmit` exits `0`, and `booking.service.spec.ts` + `payment.lifecycle.spec.ts` pass (`26 / 26` tests).
+
+---
+
+## 10. Current Azure Deployment & Recent Fixes (December 2026)
+
+* **Azure App Service**: `https://cobuddy-customer-api-avinash-gshhhhfbdrf2dab4.indiasouthcentral-01.azurewebsites.net`
+* **Internal S2S Payment Verification Endpoint**: Added `GET /api/v1/internal/bookings/:id/payment-status` (`InternalServiceGuard`, `X-Internal-Service-Key`) so Companion Backend can authoritatively reconcile booking payment state before session Check-In (unauthenticated requests return `401`).
+* **Downstream Payment Sync Retry**: `PaymentService.confirmBookingPayment` now re-invokes `syncConfirmedBookingDownstream(bookingId)` even when a booking is already marked `completed`/`confirmed`, and logs warnings if downstream Companion sync fails or returns `false`.
+* **Simulated Payments & QA OTP**: Simulated payment bypass (`ALLOW_SIMULATED_PAYMENTS`) is restricted to `NODE_ENV !== 'production'`. QA bypass OTP is currently active on `cobuddy-customer-api-avinash` (`POST /api/v1/auth/send-otp` returned `200`, `otpChannel: "bypass"`).
