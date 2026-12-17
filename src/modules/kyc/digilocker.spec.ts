@@ -218,4 +218,14 @@ describe('Customer Cashfree DigiLocker V2 flow', () => {
     expect(JSON.stringify(res)).not.toContain('pan-xml');
     expect(JSON.stringify(storedMeta)).not.toContain('pan-xml');
   });
+
+  it('degrades cleanly on getStatus when customer_kyc.digilockerMeta column is missing (P2022)', async () => {
+    (prisma.customerKyc.findUnique as jest.Mock)
+      .mockRejectedValueOnce(Object.assign(new Error('column customer_kyc.digilockerMeta does not exist'), { code: 'P2022' }))
+      .mockResolvedValueOnce({ id: 'k-1', customerId: 'cus-1', docType: 'AADHAAR', docNumber: '99991234', status: 'pending' });
+    const status = await service.getStatus('cus-1');
+    expect(status.digilocker).toBeNull();
+    expect(status.documentSubmitted).toBe(true);
+    expect(status.kyc?.docNumber).toBe('****1234');
+  });
 });

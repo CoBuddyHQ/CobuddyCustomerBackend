@@ -36,7 +36,6 @@ export class ProfileService {
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
       include: {
-        kyc: true,
         settings: true,
         wallet: true,
       },
@@ -62,7 +61,7 @@ export class ProfileService {
         ...(dto.photoUrl !== undefined && { photoUrl: dto.photoUrl }),
         ...(existing?.isOnboardingComplete ? {} : { onboardingStep: 'interests' }),
       },
-      include: { kyc: true, settings: true, wallet: true },
+      include: { settings: true, wallet: true },
     });
     this.syncCustomerToAdmin(customer);
     return this.buildEnrichedProfile(customer);
@@ -79,7 +78,7 @@ export class ProfileService {
         ...(dto.gender && { gender: dto.gender }),
         ...(dto.age && { age: dto.age }),
       },
-      include: { kyc: true, settings: true, wallet: true },
+      include: { settings: true, wallet: true },
     });
     this.syncCustomerToAdmin(customer);
     return { message: 'Onboarding complete', customer: await this.buildEnrichedProfile(customer) };
@@ -128,7 +127,15 @@ export class ProfileService {
   async getCompletionStatus(customerId: string) {
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
-      include: { kyc: true },
+      select: {
+        name: true,
+        bio: true,
+        photoUrl: true,
+        city: true,
+        age: true,
+        gender: true,
+        kycStatus: true,
+      },
     });
     if (!customer) throw new NotFoundException('Customer not found');
 

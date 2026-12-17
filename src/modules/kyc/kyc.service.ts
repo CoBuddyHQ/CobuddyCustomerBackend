@@ -13,21 +13,55 @@ export class KycService {
     @Optional() private readonly cashfreeDigiLocker?: CashfreeDigiLockerService,
   ) {}
 
+  private isMissingDigilockerColumnError(err: any): boolean {
+    return (
+      err?.code === 'P2022' ||
+      /digilockermeta|does not exist/i.test(String(err?.message || ''))
+    );
+  }
+
+  private async findCustomerKycCompat(customerId: string): Promise<any> {
+    if (!this.prisma.customerKyc?.findUnique) return null;
+    try {
+      return await this.prisma.customerKyc.findUnique({ where: { customerId } });
+    } catch (err: any) {
+      if (!this.isMissingDigilockerColumnError(err)) throw err;
+      return this.prisma.customerKyc.findUnique({
+        where: { customerId },
+        select: {
+          id: true,
+          customerId: true,
+          docType: true,
+          docNumber: true,
+          legalName: true,
+          frontDocUrl: true,
+          backDocUrl: true,
+          selfieUrl: true,
+          livenessUrl: true,
+          status: true,
+          rejectionReason: true,
+          verifiedAt: true,
+          submittedAt: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+      });
+    }
+  }
+
   async authorizeFile(customerId: string, folder: string, filename: string) {
     if (!['documents', 'selfies', 'liveness'].includes(folder) ||
       !/^[a-f0-9-]{36}\.(jpe?g|png|mp4|mov)$/i.test(filename)) {
       throw new NotFoundException('Document not found');
     }
-    const record = await this.prisma.customerKyc.findUnique({ where: { customerId } });
+    const record = await this.findCustomerKycCompat(customerId);
     const urls = record ? [record.frontDocUrl, record.backDocUrl, record.selfieUrl, record.livenessUrl] : [];
     if (!urls.includes(`/api/v1/kyc/files/${folder}/${filename}`) &&
       !urls.includes(`/uploads/kyc/${folder}/${filename}`)) throw new NotFoundException('Document not found');
   }
 
   async getStatus(customerId: string) {
-    const kyc = await this.prisma.customerKyc.findUnique({
-      where: { customerId },
-    });
+    const kyc = await this.findCustomerKycCompat(customerId);
     const customer = await this.prisma.customer.findUnique({
       where: { id: customerId },
       select: { kycStatus: true },
@@ -88,9 +122,7 @@ export class KycService {
     const rawDocType = String(dto.documentType || 'AADHAAR').toUpperCase();
     const docType = rawDocType === 'DRIVING_LICENCE' ? 'DRIVING_LICENSE' : (rawDocType as 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE');
 
-    const existing = await this.prisma.customerKyc.findUnique?.({
-      where: { customerId },
-    });
+    const existing = await this.findCustomerKycCompat(customerId);
     const existingDl = (existing as any)?.digilockerMeta;
     if (
       existingDl?.status === 'VERIFIED' &&
@@ -156,9 +188,7 @@ export class KycService {
   }
 
   async checkDigiLockerAadhaarStatus(customerId: string, requestedVerificationId?: string) {
-    const existing = await this.prisma.customerKyc.findUnique?.({
-      where: { customerId },
-    });
+    const existing = await this.findCustomerKycCompat(customerId);
     const stored = (existing as any)?.digilockerMeta;
     if (!stored?.verificationId) {
       return {
@@ -461,7 +491,7 @@ export class KycService {
   }
 
   async resubmit(customerId: string) {
-    const kyc = await this.prisma.customerKyc.findUnique({ where: { customerId } });
+    const kyc = await this.findCustomerKycCompat(customerId);
     if (!kyc) throw new BadRequestException('No KYC record found');
 
     await this.prisma.customerKyc.update({
@@ -518,7 +548,7 @@ export class KycService {
 
     try {
       const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
-      const kyc = await this.prisma.customerKyc.findUnique({ where: { customerId } });
+      const kyc = await this.findCustomerKycCompat(customerId);
       if (!customer || !kyc) return;
 
       const baseUrl = adminUrl.replace(/\/+$/, '');

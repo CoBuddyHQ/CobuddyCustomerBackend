@@ -28,6 +28,13 @@ export class UploadsService {
   /**
    * Persist upload metadata + optional binary fallback into PostgreSQL.
    */
+  private isMissingColumnError(err: any): boolean {
+    return (
+      err?.code === 'P2022' ||
+      /does not exist|column .* does not exist/i.test(String(err?.message || ''))
+    );
+  }
+
   async registerFile(
     customerId: string,
     filename: string,
@@ -38,24 +45,34 @@ export class UploadsService {
     size?: number,
   ): Promise<void> {
     const fileData = buffer ? Uint8Array.from(buffer) : undefined;
-    await this.prisma.customerUpload.upsert({
-      where: { filename },
-      create: {
-        customerId,
-        filename,
-        originalName,
-        mimeType,
-        size: size ?? fileData?.byteLength ?? null,
-        data: fileData as any,
-        isPrivate,
-      },
-      update: {
-        mimeType,
-        size: size ?? fileData?.byteLength ?? undefined,
-        data: fileData as any,
-        isPrivate,
-      },
-    });
+    try {
+      await this.prisma.customerUpload.upsert({
+        where: { filename },
+        create: {
+          customerId,
+          filename,
+          originalName,
+          mimeType,
+          size: size ?? fileData?.byteLength ?? null,
+          data: fileData as any,
+          isPrivate,
+        },
+        update: {
+          mimeType,
+          size: size ?? fileData?.byteLength ?? undefined,
+          data: fileData as any,
+          isPrivate,
+        },
+      });
+    } catch (err: any) {
+      if (!this.isMissingColumnError(err)) throw err;
+      this.logger.warn(`customer_uploads binary fallback columns unavailable; saving metadata only for ${filename}.`);
+      await this.prisma.customerUpload.upsert({
+        where: { filename },
+        create: { customerId, filename, originalName, mimeType, isPrivate },
+        update: { mimeType, isPrivate },
+      });
+    }
     this.logger.log(`[UPLOAD] Registered ${isPrivate ? 'private' : 'public'} file: ${filename} for customer: ${customerId}`);
   }
 
@@ -91,12 +108,21 @@ export class UploadsService {
     }
 
     const filePath = join(process.cwd(), 'uploads', subdir, sanitizedFilename);
-    const meta = await this.prisma.customerUpload
+    let meta = await this.prisma.customerUpload
       .findUnique({
         where: { filename: sanitizedFilename },
         select: { isPrivate: true, mimeType: true, size: true, createdAt: true },
       })
       .catch(() => null);
+    if (!meta) {
+      meta = await this.prisma.customerUpload
+        .findUnique({
+          where: { filename: sanitizedFilename },
+          select: { isPrivate: true, mimeType: true, createdAt: true },
+        })
+        .then((row: any) => (row ? { ...row, size: null } : null))
+        .catch(() => null);
+    }
 
     if (meta?.isPrivate) {
       throw new ForbiddenException('Access denied to private document');

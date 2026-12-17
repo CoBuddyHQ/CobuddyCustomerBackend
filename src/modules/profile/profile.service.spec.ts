@@ -193,4 +193,24 @@ describe('ProfileService submitLegalConsent', () => {
       }),
     );
   });
+
+  it('supports Customer profiles without requiring the customer_kyc table or digilockerMeta column', async () => {
+    const findUnique = jest.fn().mockResolvedValue({
+      ...baseCustomer,
+      wallet: { balance: 100, pendingRefunds: 0, escrowHeld: 0 },
+    });
+    const prisma = {
+      customer: { findUnique },
+      customerReview: { count: jest.fn().mockResolvedValue(2) },
+      customerBooking: { count: jest.fn().mockResolvedValue(1) },
+    };
+    const service = new ProfileService(prisma as unknown as PrismaService);
+
+    const profile = await service.getProfile('cust-1');
+    expect(profile.id).toBe('cust-1');
+    expect(profile.reviewsCount).toBe(2);
+    expect(profile.totalSessions).toBe(1);
+    const includeArg = findUnique.mock.calls[0]?.[0]?.include;
+    expect(includeArg?.kyc).toBeUndefined();
+  });
 });

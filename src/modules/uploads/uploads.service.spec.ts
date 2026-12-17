@@ -61,4 +61,19 @@ describe('Customer UploadsService DB blob persistence fallback', () => {
     expect(res.setHeader).toHaveBeenCalledWith('ETag', `W/"legacy-photo.jpg-${payload.length}-0"`);
     expect(res.send).toHaveBeenCalledWith(payload);
   });
+
+  it('degrades to metadata-only registration on P2022 if binary fallback columns are absent', async () => {
+    const upsert = jest
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('The column `customer_uploads.size` does not exist'), { code: 'P2022' }))
+      .mockResolvedValueOnce({ id: 'u-2' });
+    const service = new UploadsService({ customerUpload: { upsert } } as any);
+
+    await expect(
+      service.registerFile('cust-1', 'avatar.jpg', 'avatar.jpg', 'image/jpeg', false, Buffer.from([0xff, 0xd8, 0xff]), 3),
+    ).resolves.toBeUndefined();
+    expect(upsert).toHaveBeenCalledTimes(2);
+    expect(upsert.mock.calls[1][0].create).not.toHaveProperty('size');
+    expect(upsert.mock.calls[1][0].create).not.toHaveProperty('data');
+  });
 });
