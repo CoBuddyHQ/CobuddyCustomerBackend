@@ -37,9 +37,7 @@ export class UploadsService {
     buffer?: Buffer,
     size?: number,
   ): Promise<void> {
-    const fileData = buffer
-      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
-      : undefined;
+    const fileData = buffer ? Uint8Array.from(buffer) : undefined;
     await this.prisma.customerUpload.upsert({
       where: { filename },
       create: {
