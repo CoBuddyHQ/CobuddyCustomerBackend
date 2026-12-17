@@ -10,6 +10,7 @@ import {
   UseGuards,
   UseInterceptors,
   UploadedFile,
+  BadRequestException,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
@@ -140,14 +141,24 @@ export class ProfileController {
           cb(null, dir);
         },
         filename: (req: any, file: any, cb: any) => {
-          const ext = extname(file.originalname || '') || '.jpg';
-          const uniqueName = `${randomUUID()}${ext}`;
-          cb(null, uniqueName);
+          const rawExt = extname(file.originalname || '').toLowerCase();
+          const mime = String(file.mimetype || '').trim().toLowerCase();
+          const extMap: Record<string, string> = {
+            'image/jpeg': '.jpg',
+            'image/jpg': '.jpg',
+            'image/png': '.png',
+            'image/webp': '.webp',
+          };
+          const ext = ['.jpg', '.jpeg', '.jfif', '.png', '.webp'].includes(rawExt)
+            ? rawExt
+            : extMap[mime] || '.jpg';
+          cb(null, `${randomUUID()}${ext}`);
         },
       }),
       fileFilter: (req: any, file: any, cb: any) => {
-        if (!file.mimetype.match(/\/(jpg|jpeg|png|webp)$/)) {
-          return cb(new Error('Only image files are allowed'), false);
+        const mime = String(file.mimetype || '').trim().toLowerCase();
+        if (!['image/jpg', 'image/jpeg', 'image/png', 'image/webp'].includes(mime)) {
+          return cb(new BadRequestException('Only JPG, PNG, or WebP images are allowed.'), false);
         }
         cb(null, true);
       },
@@ -157,7 +168,9 @@ export class ProfileController {
   async uploadPhoto(@CurrentCustomer() customer: any, @UploadedFile() file: any, @Req() req?: any) {
     validateUpload(file, true);
     if (this.uploadsService?.registerFile) {
-      const buffer = this.uploadsService.readDiskBufferSafe(file.path);
+      const buffer = this.uploadsService.readDiskBufferAsync
+        ? await this.uploadsService.readDiskBufferAsync(file.path)
+        : this.uploadsService.readDiskBufferSafe(file.path);
       await this.uploadsService.registerFile(
         customer.id,
         file.filename,

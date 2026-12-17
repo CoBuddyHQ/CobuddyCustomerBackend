@@ -1,12 +1,17 @@
-import { Injectable, BadRequestException, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, BadRequestException, NotFoundException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
+import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
-import { SubmitKycDocumentDto } from './dto/kyc.dto';
+import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
+import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
 
 @Injectable()
 export class KycService {
   private readonly logger = new Logger(KycService.name);
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly cashfreeDigiLocker?: CashfreeDigiLockerService,
+  ) {}
 
   async authorizeFile(customerId: string, folder: string, filename: string) {
     if (!['documents', 'selfies', 'liveness'].includes(folder) ||
@@ -51,10 +56,11 @@ export class KycService {
     const maskedKyc = kyc
       ? {
           ...kyc,
-          docNumber:
-            kyc.docNumber && kyc.docNumber.length > 4
+          docNumber: kyc.docNumber
+            ? kyc.docNumber.length > 4
               ? `****${kyc.docNumber.slice(-4)}`
-              : '****',
+              : '****'
+            : null,
         }
       : null;
 
@@ -64,7 +70,292 @@ export class KycService {
       documentSubmitted,
       selfieSubmitted,
       livenessSubmitted,
+      digilocker: (kyc as any)?.digilockerMeta ?? null,
       kyc: maskedKyc,
+    };
+  }
+
+  async startDigiLockerAadhaar(customerId: string, dto: StartDigiLockerDto) {
+    if (!dto?.consentAccepted) {
+      throw new BadRequestException('Explicit consent is required before starting DigiLocker verification.');
+    }
+    if (!this.cashfreeDigiLocker) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server. No verification was started.',
+      );
+    }
+
+    const rawDocType = String(dto.documentType || 'AADHAAR').toUpperCase();
+    const docType = rawDocType === 'DRIVING_LICENCE' ? 'DRIVING_LICENSE' : (rawDocType as 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE');
+
+    const existing = await this.prisma.customerKyc.findUnique?.({
+      where: { customerId },
+    });
+    const existingDl = (existing as any)?.digilockerMeta;
+    if (
+      existingDl?.status === 'VERIFIED' &&
+      (existingDl?.documentFetched === true || existingDl?.photoFetched === true) &&
+      existingDl?.environment === 'production'
+    ) {
+      return {
+        provider: existingDl.provider,
+        environment: existingDl.environment,
+        isSandbox: false,
+        documentType: existingDl.documentType || docType,
+        verificationId: existingDl.verificationId,
+        referenceId: existingDl.referenceId ?? null,
+        url: null,
+        status: 'VERIFIED',
+        alreadyVerified: true,
+        verified: true,
+        sandboxVerified: false,
+        documentFetched: true,
+        photoFetched: Boolean(existingDl.photoFetched),
+        photoByteLength: existingDl.photoByteLength ?? null,
+        message: 'Identity is already verified via DigiLocker.',
+      };
+    }
+
+    const shortId = customerId.replace(/[^a-zA-Z0-9]/g, '').slice(-8) || 'cus';
+    const verificationId = `cb_cus_${shortId}_${crypto.randomBytes(6).toString('hex')}`;
+    const redirectUrl =
+      process.env.CASHFREE_DIGILOCKER_REDIRECT_URL?.trim() || 'https://www.cashfree.com';
+
+    const created = await this.cashfreeDigiLocker.createDigiLockerUrl(verificationId, redirectUrl, docType);
+    const meta = {
+      provider: created.provider,
+      environment: created.environment,
+      isSandbox: created.isSandbox,
+      verificationId: created.verificationId,
+      referenceId: created.referenceId,
+      documentType: docType,
+      status: created.status,
+      documentFetched: false,
+      photoFetched: false,
+      photoByteLength: null,
+      initiatedAt: new Date().toISOString(),
+      authenticatedAt: null,
+      verifiedAt: null,
+    };
+
+    const prismaDocType = docType === 'DRIVING_LICENSE' ? 'DL' : docType;
+    await this.prisma.customerKyc.upsert({
+      where: { customerId },
+      create: { customerId, docType: prismaDocType, digilockerMeta: meta } as any,
+      update: { digilockerMeta: meta } as any,
+    });
+
+    return {
+      ...created,
+      verified: false,
+      sandboxVerified: false,
+      documentFetched: false,
+      photoFetched: false,
+      photoByteLength: null,
+    };
+  }
+
+  async checkDigiLockerAadhaarStatus(customerId: string, requestedVerificationId?: string) {
+    const existing = await this.prisma.customerKyc.findUnique?.({
+      where: { customerId },
+    });
+    const stored = (existing as any)?.digilockerMeta;
+    if (!stored?.verificationId) {
+      return {
+        provider: 'cashfree_digilocker',
+        environment: null,
+        isSandbox: false,
+        verificationId: null,
+        referenceId: null,
+        status: 'NOT_STARTED',
+        verified: false,
+        sandboxVerified: false,
+        photoFetched: false,
+        photoByteLength: null,
+        message: 'DigiLocker verification has not been started yet.',
+      };
+    }
+
+    const reqId = requestedVerificationId?.trim();
+    if (reqId && reqId !== stored.verificationId) {
+      throw new BadRequestException('Verification session does not belong to this account.');
+    }
+
+    const storedDocType: 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE' =
+      stored.documentType === 'PAN'
+        ? 'PAN'
+        : stored.documentType === 'DRIVING_LICENSE' || stored.documentType === 'DRIVING_LICENCE'
+          ? 'DRIVING_LICENSE'
+          : 'AADHAAR';
+
+    if (
+      (stored.status === 'VERIFIED' || stored.status === 'VERIFIED_SANDBOX') &&
+      (stored.documentFetched === true || stored.photoFetched === true)
+    ) {
+      const isSandbox = stored.environment === 'sandbox';
+      return {
+        provider: stored.provider || 'cashfree_digilocker',
+        environment: stored.environment,
+        isSandbox,
+        documentType: storedDocType,
+        verificationId: stored.verificationId,
+        referenceId: stored.referenceId ?? null,
+        status: stored.status,
+        verified: !isSandbox,
+        sandboxVerified: isSandbox,
+        documentFetched: true,
+        photoFetched: Boolean(stored.photoFetched),
+        photoByteLength: stored.photoByteLength ?? null,
+        authenticatedAt: stored.authenticatedAt ?? null,
+        verifiedAt: stored.verifiedAt ?? null,
+        message: isSandbox
+          ? `Your ${storedDocType} was verified via DigiLocker in test mode. Test verification does not approve live KYC.`
+          : `Your ${storedDocType} has been securely verified via DigiLocker.`,
+      };
+    }
+
+    if (!this.cashfreeDigiLocker) {
+      throw new ServiceUnavailableException(
+        'Cashfree DigiLocker is not configured on this server.',
+      );
+    }
+
+    const dlStatus = await this.cashfreeDigiLocker.getDigiLockerStatus(stored.verificationId);
+    if (dlStatus.status !== 'AUTHENTICATED') {
+      const nextMeta = {
+        ...stored,
+        referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+        status: dlStatus.status,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+      };
+      await this.prisma.customerKyc.upsert({
+        where: { customerId },
+        create: { customerId, docType: 'AADHAAR', digilockerMeta: nextMeta } as any,
+        update: { digilockerMeta: nextMeta } as any,
+      });
+      return {
+        provider: dlStatus.provider,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        verificationId: dlStatus.verificationId,
+        referenceId: nextMeta.referenceId,
+        status: dlStatus.status,
+        verified: false,
+        sandboxVerified: false,
+        photoFetched: false,
+        photoByteLength: null,
+        message:
+          dlStatus.status === 'PENDING'
+            ? 'Waiting for Aadhaar OTP and consent completion on DigiLocker.'
+            : `DigiLocker status: ${dlStatus.status}. Please retry if incomplete.`,
+      };
+    }
+
+    const authenticatedAt = stored.authenticatedAt || new Date().toISOString();
+    const photoMeta = await this.cashfreeDigiLocker.fetchDigiLockerAadhaarPhotoMeta(
+      stored.verificationId,
+      storedDocType,
+    );
+    const docOk =
+      storedDocType === 'AADHAAR' ? photoMeta.photoFetched : photoMeta.documentFetched;
+    if (!docOk) {
+      const missingStatus = storedDocType === 'AADHAAR' ? 'PHOTO_MISSING' : 'DOCUMENT_MISSING';
+      const missingMeta = {
+        ...stored,
+        referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+        documentType: storedDocType,
+        status: missingStatus,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        documentFetched: false,
+        photoFetched: false,
+        photoByteLength: null,
+        authenticatedAt,
+      };
+      await this.prisma.customerKyc.upsert({
+        where: { customerId },
+        create: { customerId, docType: storedDocType === 'DRIVING_LICENSE' ? 'DL' : storedDocType, digilockerMeta: missingMeta } as any,
+        update: { digilockerMeta: missingMeta } as any,
+      });
+      return {
+        provider: dlStatus.provider,
+        environment: dlStatus.environment,
+        isSandbox: dlStatus.isSandbox,
+        documentType: storedDocType,
+        verificationId: dlStatus.verificationId,
+        referenceId: missingMeta.referenceId,
+        status: missingStatus,
+        verified: false,
+        sandboxVerified: false,
+        documentFetched: false,
+        photoFetched: false,
+        photoByteLength: null,
+        authenticatedAt,
+        message:
+          storedDocType === 'AADHAAR'
+            ? 'DigiLocker authenticated, but Aadhaar photo was not returned. Verification was not marked complete.'
+            : `DigiLocker authenticated, but ${storedDocType} document details were not returned. Please retry.`,
+      };
+    }
+
+    const verifiedAt = new Date().toISOString();
+    const isSandbox = dlStatus.environment === 'sandbox';
+    const nextStatus = isSandbox ? 'VERIFIED_SANDBOX' : 'VERIFIED';
+    const prismaDocType = storedDocType === 'DRIVING_LICENSE' ? 'DL' : storedDocType;
+    const doneMeta = {
+      ...stored,
+      referenceId: dlStatus.referenceId ?? stored.referenceId ?? null,
+      documentType: storedDocType,
+      status: nextStatus,
+      environment: dlStatus.environment,
+      isSandbox,
+      documentFetched: true,
+      photoFetched: photoMeta.photoFetched,
+      photoByteLength: photoMeta.photoByteLength,
+      authenticatedAt,
+      verifiedAt,
+    };
+
+    // Sandbox verification NEVER sets production Customer.kycStatus = 'verified'.
+    await this.prisma.customerKyc.upsert({
+      where: { customerId },
+      create: {
+        customerId,
+        docType: prismaDocType,
+        digilockerMeta: doneMeta,
+        ...(!isSandbox ? { status: 'verified', verifiedAt: new Date() } : {}),
+      } as any,
+      update: {
+        digilockerMeta: doneMeta,
+        ...(!isSandbox ? { docType: prismaDocType, status: 'verified', verifiedAt: new Date() } : {}),
+      } as any,
+    });
+    if (!isSandbox) {
+      await this.prisma.customer.update({
+        where: { id: customerId },
+        data: { kycStatus: 'verified' },
+      });
+    }
+
+    return {
+      provider: dlStatus.provider,
+      environment: dlStatus.environment,
+      isSandbox,
+      documentType: storedDocType,
+      verificationId: dlStatus.verificationId,
+      referenceId: doneMeta.referenceId,
+      status: nextStatus,
+      verified: !isSandbox,
+      sandboxVerified: isSandbox,
+      documentFetched: true,
+      photoFetched: photoMeta.photoFetched,
+      photoByteLength: photoMeta.photoByteLength,
+      authenticatedAt,
+      verifiedAt,
+      message: isSandbox
+        ? `Your ${storedDocType} was verified via DigiLocker in test mode. Test verification does not approve live KYC.`
+        : `Your ${storedDocType} has been securely verified via DigiLocker.`,
     };
   }
 

@@ -485,25 +485,41 @@ export class CompanionClientService {
   async syncBookingToAdmin(payload: any) {
     const correlationId = crypto.randomUUID();
     const endpoint = `${this.adminApiUrl}/api/internal/bookings/sync`;
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: this.getHeaders(correlationId),
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
+    const maxAttempts = 2;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: this.getHeaders(correlationId),
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) {
+          const isTransient = res.status === 429 || res.status >= 500;
+          if (isTransient && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 250));
+            continue;
+          }
+          const errBody = await res.text().catch(() => '');
+          this.logger.warn(
+            `[CompanionClient] [${correlationId}] Failed to sync booking to admin: ${res.status}${errBody ? ` - ${errBody}` : ''}`,
+          );
+          return { success: false, synced: false, status: res.status };
+        }
+        return await res.json().catch(() => ({ success: true, synced: true }));
+      } catch (e: any) {
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
         this.logger.warn(
-          `[CompanionClient] [${correlationId}] Failed to sync booking to admin: ${res.status}${errBody ? ` - ${errBody}` : ''}`,
+          `[CompanionClient] [${correlationId}] Error syncing booking to admin: ${e.message}`,
         );
+        return { success: false, synced: false, error: 'network_error' };
       }
-      return await res.json().catch(() => ({}));
-    } catch (e: any) {
-      this.logger.warn(
-        `[CompanionClient] [${correlationId}] Error syncing booking to admin: ${e.message}`,
-      );
     }
+    return { success: false, synced: false };
   }
 
   // ── POST /api/internal/reviews/sync (Admin Backend) ────────────────────────

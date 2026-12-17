@@ -6,10 +6,12 @@ import {
   Logger,
   Inject,
   forwardRef,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ChatGateway } from './chat.gateway';
 import { CompanionClientService } from '../companion-client/companion-client.service';
+import { FcmService } from '../notifications/fcm.service';
 
 import { resolveConfiguredIceServers } from './call-ice.util';
 
@@ -38,6 +40,7 @@ export class ChatService {
     private readonly chatGateway: ChatGateway,
     @Inject(forwardRef(() => CompanionClientService))
     private readonly companionClient?: CompanionClientService,
+    @Optional() private readonly fcmService?: FcmService,
   ) {}
 
   // ── Helper: Format conversation for client output ──────────────────────────
@@ -781,24 +784,35 @@ export class ChatService {
     if (sender.role === 'companion' && conv.customerId) {
       const isOnline = this.chatGateway.isUserOnline(conv.customerId);
       if (!isOnline) {
+        const title = `New message from ${conv.companionName || 'Companion'}`;
+        const body = previewText.length > 80 ? `${previewText.slice(0, 80)}...` : previewText;
+        const routeParams = {
+          conversationId: conv.id,
+          companionName: conv.companionName,
+          companionId: conv.companionId,
+          bookingId: conv.bookingId,
+        };
         await this.prisma.customerNotification.create({
           data: {
             customerId: conv.customerId,
-            title: `New message from ${conv.companionName || 'Companion'}`,
-            description: previewText.length > 80 ? `${previewText.slice(0, 80)}...` : previewText,
+            title,
+            description: body,
             category: 'chat',
             icon: 'chat-processing',
             iconColor: '#D4AF37',
             route: 'CompanionChatScreen',
             stack: 'ChatStack',
-            routeParams: {
-              conversationId: conv.id,
-              companionName: conv.companionName,
-              companionId: conv.companionId,
-              bookingId: conv.bookingId,
-            },
+            routeParams,
           },
         });
+        void this.fcmService?.sendToCustomer(conv.customerId, {
+          title,
+          body,
+          category: 'chat',
+          route: 'CompanionChatScreen',
+          stack: 'ChatStack',
+          routeParams,
+        }).catch(() => undefined);
       }
     }
   }

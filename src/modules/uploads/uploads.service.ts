@@ -1,6 +1,6 @@
 import { Injectable, ForbiddenException, NotFoundException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { existsSync, createReadStream, readFileSync } from 'fs';
+import { existsSync, createReadStream, readFileSync, promises as fsPromises } from 'fs';
 import { join } from 'path';
 import type { Response } from 'express';
 
@@ -37,7 +37,9 @@ export class UploadsService {
     buffer?: Buffer,
     size?: number,
   ): Promise<void> {
-    const fileData = buffer ?? undefined;
+    const fileData = buffer
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : undefined;
     await this.prisma.customerUpload.upsert({
       where: { filename },
       create: {
@@ -45,14 +47,14 @@ export class UploadsService {
         filename,
         originalName,
         mimeType,
-        size: size ?? fileData?.length ?? null,
-        data: fileData ? Uint8Array.from(fileData) : undefined,
+        size: size ?? fileData?.byteLength ?? null,
+        data: fileData as any,
         isPrivate,
       },
       update: {
         mimeType,
-        size: size ?? fileData?.length ?? undefined,
-        data: fileData ? Uint8Array.from(fileData) : undefined,
+        size: size ?? fileData?.byteLength ?? undefined,
+        data: fileData as any,
         isPrivate,
       },
     });
@@ -71,8 +73,18 @@ export class UploadsService {
     }
   }
 
+  async readDiskBufferAsync(filePath?: string): Promise<Buffer | undefined> {
+    if (!filePath) return undefined;
+    try {
+      return await fsPromises.readFile(filePath);
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
-   * Stream a public upload — checks local disk first and falls back to PostgreSQL blob storage.
+   * Stream a public upload — fetches lightweight metadata ONLY (never pulls BYTEA blob when disk copy exists)
+   * and sets strong ETag + immutable Cache-Control headers for CDN/mobile caching.
    */
   async streamPublicFile(filename: string, res: Response, subdir: 'public' | 'profiles' = 'public'): Promise<void> {
     const sanitizedFilename = (filename || '').replace(/[^a-zA-Z0-9.\-_]/g, '');
@@ -81,11 +93,14 @@ export class UploadsService {
     }
 
     const filePath = join(process.cwd(), 'uploads', subdir, sanitizedFilename);
-    const record = await this.prisma.customerUpload
-      .findUnique({ where: { filename: sanitizedFilename } })
+    const meta = await this.prisma.customerUpload
+      .findUnique({
+        where: { filename: sanitizedFilename },
+        select: { isPrivate: true, mimeType: true, size: true, createdAt: true },
+      })
       .catch(() => null);
 
-    if (record?.isPrivate) {
+    if (meta?.isPrivate) {
       throw new ForbiddenException('Access denied to private document');
     }
 
@@ -93,6 +108,7 @@ export class UploadsService {
     const fallbackMime: Record<string, string> = {
       jpg: 'image/jpeg',
       jpeg: 'image/jpeg',
+      jfif: 'image/jpeg',
       png: 'image/png',
       webp: 'image/webp',
       gif: 'image/gif',
@@ -100,9 +116,29 @@ export class UploadsService {
       mp4: 'video/mp4',
       mov: 'video/quicktime',
     };
-    const contentType = record?.mimeType || fallbackMime[ext] || 'application/octet-stream';
+    const contentType = meta?.mimeType || fallbackMime[ext] || 'application/octet-stream';
+    const createdAtMs =
+      meta?.createdAt instanceof Date
+        ? meta.createdAt.getTime()
+        : meta?.createdAt
+          ? new Date(meta.createdAt as any).getTime()
+          : 0;
+    const safeCreatedAtMs = Number.isFinite(createdAtMs) ? createdAtMs : 0;
+    const etag = meta ? `W/"${sanitizedFilename}-${meta.size ?? 0}-${safeCreatedAtMs}"` : undefined;
+    if (etag) {
+      res.setHeader('ETag', etag);
+      const ifNoneMatch = (res.req as any)?.headers?.['if-none-match'];
+      if (ifNoneMatch && ifNoneMatch === etag) {
+        res.status(304).end();
+        return;
+      }
+    }
 
-    if (existsSync(filePath)) {
+    const hasDiskFile = await fsPromises
+      .access(filePath)
+      .then(() => true)
+      .catch(() => false);
+    if (hasDiskFile) {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -110,11 +146,17 @@ export class UploadsService {
       return;
     }
 
-    if (record?.data) {
+    const blob = await this.prisma.customerUpload
+      .findUnique({
+        where: { filename: sanitizedFilename },
+        select: { data: true },
+      })
+      .catch(() => null);
+    if (blob?.data) {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.send(Buffer.from(record.data));
+      res.send(Buffer.from(blob.data));
       return;
     }
 
@@ -122,36 +164,47 @@ export class UploadsService {
   }
 
   /**
-   * Stream a private file — enforces ownership: only the uploading customer may access it.
+   * Stream a private file — enforces ownership using lightweight metadata query first.
    */
   async streamPrivateFile(customerId: string, filename: string, res: Response): Promise<void> {
-    const record = await this.prisma.customerUpload.findUnique({
+    const meta = await this.prisma.customerUpload.findUnique({
       where: { filename },
+      select: { customerId: true, mimeType: true },
     });
 
-    if (!record) {
+    if (!meta) {
       throw new NotFoundException('Requested private document not found');
     }
 
-    if (record.customerId !== customerId) {
+    if (meta.customerId !== customerId) {
       this.logger.warn(
-        `[UPLOAD IDOR] customerId: ${customerId} tried to access file owned by: ${record.customerId} | filename: ${filename}`,
+        `[UPLOAD IDOR] customerId: ${customerId} tried to access file owned by: ${meta.customerId} | filename: ${filename}`,
       );
       throw new ForbiddenException('Access denied to requested document');
     }
 
     const sanitizedFilename = filename.replace(/[^a-zA-Z0-9.\-_]/g, '');
     const filePath = join(process.cwd(), 'uploads', 'private', sanitizedFilename);
+    const hasDiskFile = await fsPromises
+      .access(filePath)
+      .then(() => true)
+      .catch(() => false);
 
-    if (existsSync(filePath)) {
-      res.setHeader('Content-Type', record.mimeType || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', meta.mimeType || 'application/octet-stream');
+
+    if (hasDiskFile) {
       createReadStream(filePath).pipe(res);
       return;
     }
 
-    if (record.data) {
-      res.setHeader('Content-Type', record.mimeType || 'application/octet-stream');
-      res.send(Buffer.from(record.data));
+    const blob = await this.prisma.customerUpload.findUnique({
+      where: { filename },
+      select: { data: true },
+    });
+    if (blob?.data) {
+      res.send(Buffer.from(blob.data));
       return;
     }
 

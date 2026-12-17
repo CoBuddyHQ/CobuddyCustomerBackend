@@ -12,6 +12,7 @@ import { CompanionClientService } from '../companion-client/companion-client.ser
 import { BookingService } from '../booking/booking.service';
 import { UpdateCustomerSessionLocationDto } from './dto/session-location.dto';
 import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
+import { FcmService } from '../notifications/fcm.service';
 
 @Injectable()
 export class SessionService {
@@ -21,6 +22,7 @@ export class SessionService {
     private prisma: PrismaService,
     @Optional() private companionClient?: CompanionClientService,
     @Optional() private bookingService?: BookingService,
+    @Optional() private fcmService?: FcmService,
   ) {}
 
   private isTerminalBookingStatus(status?: string | null): boolean {
@@ -111,6 +113,51 @@ export class SessionService {
     }
   }
 
+  private async reconcileIfStale(candidate: any, nowMs: number): Promise<'completed' | 'cancelled' | null> {
+    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
+    const rawStatus = String(candidate?.status || '').toLowerCase();
+    if (!['checked_in', 'active', 'extending', 'in_progress', 'started'].includes(rawStatus)) {
+      return null;
+    }
+
+    const bookingStatus = String(candidate?.booking?.status || '').toLowerCase();
+    if (this.isTerminalBookingStatus(bookingStatus)) {
+      const reconciledStatus = bookingStatus === 'completed' ? 'completed' : 'cancelled';
+      await this.reconcileStaleSession(candidate, reconciledStatus, false);
+      return reconciledStatus;
+    }
+
+    const startedMs = new Date(candidate?.checkInTime || candidate?.createdAt || 0).getTime();
+    const durationMins = Number(
+      candidate?.totalMinutes ??
+        (candidate?.booking?.durationHours ? Math.round(Number(candidate.booking.durationHours) * 60) : 60),
+    );
+    const extMins = Number(candidate?.extensionMinutes ?? 0);
+
+    if (rawStatus === 'checked_in' && Number.isFinite(startedMs) && startedMs > 0) {
+      if (nowMs - startedMs > STALE_ABANDONED_MS) {
+        await this.reconcileStaleSession(candidate, 'cancelled', false);
+        return 'cancelled';
+      }
+    }
+
+    if (
+      ['active', 'extending', 'in_progress', 'started'].includes(rawStatus) &&
+      Number.isFinite(startedMs) &&
+      startedMs > 0 &&
+      Number.isFinite(durationMins) &&
+      durationMins > 0
+    ) {
+      const scheduledEndMs = startedMs + (durationMins + Math.max(0, extMins)) * 60_000;
+      if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
+        await this.reconcileStaleSession(candidate, 'completed', true);
+        return 'completed';
+      }
+    }
+
+    return null;
+  }
+
   async getCurrentSession(customerId: string) {
     const candidates = this.prisma.customerSession.findMany
       ? await this.prisma.customerSession.findMany({
@@ -135,45 +182,11 @@ export class SessionService {
           .then((row: any) => (row ? [row] : []));
 
     const nowMs = Date.now();
-    const STALE_ABANDONED_MS = 2 * 60 * 60 * 1000;
     let firstValid: any = null;
 
     for (const candidate of candidates) {
-      const bookingStatus = String(candidate?.booking?.status || '').toLowerCase();
-      if (this.isTerminalBookingStatus(bookingStatus)) {
-        const reconciledStatus = bookingStatus === 'completed' ? 'completed' : 'cancelled';
-        await this.reconcileStaleSession(candidate, reconciledStatus, false);
-        continue;
-      }
-
-      const rawStatus = String(candidate?.status || '').toLowerCase();
-      const startedMs = new Date(candidate?.checkInTime || candidate?.createdAt || 0).getTime();
-      const durationMins = Number(
-        candidate?.totalMinutes ??
-          (candidate?.booking?.durationHours ? Math.round(Number(candidate.booking.durationHours) * 60) : 60),
-      );
-      const extMins = Number(candidate?.extensionMinutes ?? 0);
-
-      if (rawStatus === 'checked_in' && Number.isFinite(startedMs) && startedMs > 0) {
-        if (nowMs - startedMs > STALE_ABANDONED_MS) {
-          await this.reconcileStaleSession(candidate, 'cancelled', false);
-          continue;
-        }
-      }
-
-      if (
-        ['active', 'extending', 'in_progress', 'started'].includes(rawStatus) &&
-        Number.isFinite(startedMs) &&
-        startedMs > 0 &&
-        Number.isFinite(durationMins) &&
-        durationMins > 0
-      ) {
-        const scheduledEndMs = startedMs + (durationMins + Math.max(0, extMins)) * 60_000;
-        if (nowMs - scheduledEndMs > STALE_ABANDONED_MS) {
-          await this.reconcileStaleSession(candidate, 'completed', true);
-          continue;
-        }
-      }
+      const reconciled = await this.reconcileIfStale(candidate, nowMs);
+      if (reconciled) continue;
 
       if (!firstValid) {
         firstValid = this.toSessionResponse(candidate);
@@ -189,7 +202,19 @@ export class SessionService {
       include: { booking: true },
       orderBy: { createdAt: 'desc' },
     });
-    return session ? this.toSessionResponse(session) : null;
+    if (!session) return null;
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    return this.toSessionResponse(
+      reconciled
+        ? {
+            ...session,
+            status: reconciled,
+            ...(reconciled === 'completed'
+              ? { checkOutTime: session?.booking?.completedAt || new Date() }
+              : {}),
+          }
+        : session,
+    );
   }
 
   async getSessionById(customerId: string, sessionId: string) {
@@ -202,7 +227,18 @@ export class SessionService {
       orderBy: { createdAt: 'desc' },
     });
     if (!session) throw new NotFoundException('Session not found');
-    return this.toSessionResponse(session);
+    const reconciled = await this.reconcileIfStale(session, Date.now());
+    return this.toSessionResponse(
+      reconciled
+        ? {
+            ...session,
+            status: reconciled,
+            ...(reconciled === 'completed'
+              ? { checkOutTime: session?.booking?.completedAt || new Date() }
+              : {}),
+          }
+        : session,
+    );
   }
 
   private async syncSessionTransitionToAdmin(
@@ -457,6 +493,18 @@ export class SessionService {
     });
 
     if (session.bookingId) {
+      void this.fcmService?.sendToCustomer(customerId, {
+        title: 'Session Completed',
+        body: `Your session with ${session.booking?.companionName || 'your companion'} has ended.`,
+        category: 'session',
+        route: 'CompanionReviewScreen',
+        stack: 'LiveSessionStack',
+        routeParams: {
+          bookingId: session.bookingId,
+          companionId: session.companionId,
+          companionName: session.booking?.companionName,
+        },
+      }).catch(() => undefined);
       const endedIso = completedAt.toISOString();
       const startedIso = updated.checkInTime?.toISOString?.();
       this.syncSessionTransitionToAdmin(updated.booking || session.booking, updated, 'completed', {

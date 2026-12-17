@@ -12,6 +12,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { ChatService } from '../chat/chat.service';
+import { FcmService } from '../notifications/fcm.service';
 import {
   generateShortBookingRef,
   isUniqueBookingRefError,
@@ -66,6 +67,7 @@ export class BookingService {
     private prisma: PrismaService,
     @Optional() private companionClient?: CompanionClientService,
     @Optional() private chatService?: ChatService,
+    @Optional() private fcmService?: FcmService,
   ) {}
 
   async getBookingQuote(dto: BookingPriceQuoteDto) {
@@ -187,6 +189,7 @@ export class BookingService {
     const baseTotal = Math.round(baseRate * durationHours);
     const platformFee = Math.round(baseTotal * feeFraction);
     const taxAmount = Math.round(baseTotal * taxFraction);
+    const discountAmount = 0;
     return {
       currency: 'INR',
       durationHours,
@@ -194,8 +197,12 @@ export class BookingService {
       baseRate,
       baseTotal,
       platformFee,
+      platformFeePercent: Math.round(feeFraction * 10000) / 100,
       taxAmount,
-      totalAmount: baseTotal + platformFee + taxAmount,
+      taxPercent: Math.round(taxFraction * 10000) / 100,
+      discountAmount,
+      taxBasisPendingCaConfirmation: true,
+      totalAmount: Math.max(0, baseTotal + platformFee + taxAmount - discountAmount),
       _bundle: bundle,
     };
   }
@@ -674,6 +681,14 @@ export class BookingService {
     }
 
     this.logger.log('Booking request and server-calculated price were stored.');
+    void this.fcmService?.sendToCustomer(customerId, {
+      title: 'Booking Request Sent',
+      body: `Your request (${booking.bookingRef || booking.id}) to ${dto.companionName || 'your companion'} has been sent.`,
+      category: 'booking',
+      route: 'BookingDetailScreen',
+      stack: 'BookingsTab',
+      routeParams: { bookingId: booking.id },
+    }).catch(() => undefined);
 
     // Return the dispatch outcome so the app cannot claim the companion received
     // the request when the cross-service call failed.
@@ -1359,6 +1374,18 @@ export class BookingService {
                 },
               },
             });
+            void this.fcmService?.sendToCustomer(booking.customerId, {
+              title: 'Session Started! 🎉',
+              body: `Your session with ${booking.companionName || 'your companion'} is now in progress.`,
+              category: 'session',
+              route: 'ActiveSessionScreen',
+              stack: 'LiveSessionStack',
+              routeParams: {
+                bookingId: booking.id,
+                companionId: booking.companionId,
+                companionName: booking.companionName,
+              },
+            }).catch(() => undefined);
           }
       }
       if (status === 'completed') {
@@ -1731,6 +1758,58 @@ export class BookingService {
       where: { id: bookingId },
       include: { sessions: true },
     });
+
+    if (['accepted', 'declined', 'cancelled', 'expired', 'completed', 'counter_offer'].includes(status)) {
+      const pushMetaByStatus: Record<string, { title: string; body: string; category: string; route: string }> = {
+        accepted: {
+          title: 'Booking Accepted! 🎉',
+          body: `${booking.companionName || 'Your companion'} accepted your booking. Complete payment to confirm.`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
+        },
+        declined: {
+          title: 'Booking Declined',
+          body: `${booking.companionName || 'The companion'} couldn't accept this booking.${dto.reason ? ` Reason: ${dto.reason}` : ''}`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
+        },
+        cancelled: {
+          title: 'Booking Cancelled',
+          body: `Your booking with ${booking.companionName || 'your companion'} was cancelled.${dto.reason ? ` Reason: ${dto.reason}` : ''}`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
+        },
+        expired: {
+          title: 'Booking Request Expired',
+          body: `Your booking request to ${booking.companionName || 'the companion'} expired.`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
+        },
+        completed: {
+          title: 'Session Completed',
+          body: `Your session with ${booking.companionName || 'your companion'} is complete. Tap to leave a review.`,
+          category: 'session',
+          route: 'CompanionReviewScreen',
+        },
+        counter_offer: {
+          title: 'New Time Proposed',
+          body: `${booking.companionName || 'Your companion'} sent a counter-offer for your booking.`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
+        },
+      };
+      const meta = pushMetaByStatus[status];
+      if (meta) {
+        void this.fcmService?.sendToCustomer(booking.customerId, {
+          title: meta.title,
+          body: meta.body,
+          category: meta.category,
+          route: meta.route,
+          stack: status === 'completed' ? 'LiveSessionStack' : 'BookingsTab',
+          routeParams: { bookingId, status },
+        }).catch(() => undefined);
+      }
+    }
 
     // S2S Sync to Admin Backend on every status change
     if (this.companionClient) {

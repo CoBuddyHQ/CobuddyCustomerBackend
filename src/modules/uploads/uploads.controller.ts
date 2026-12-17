@@ -16,7 +16,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { randomUUID } from 'crypto';
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, openSync, readSync, closeSync, unlinkSync } from 'fs';
 import type { Response } from 'express';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -44,24 +44,31 @@ const MIME_TO_EXT: Record<string, string> = {
   'video/quicktime': '.mov',
 };
 
-const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.mp4', '.mov'];
+const ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.pdf', '.mp4', '.mov'];
 
 function detectMagicMime(filePath: string): string | null {
   try {
-    const buf = readFileSync(filePath);
-    if (buf.length < 4) return null;
-    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
-    if (
-      buf.length >= 12 &&
-      buf.toString('ascii', 0, 4) === 'RIFF' &&
-      buf.toString('ascii', 8, 12) === 'WEBP'
-    ) {
-      return 'image/webp';
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(16);
+      const bytesRead = readSync(fd, buf, 0, 16, 0);
+      const header = buf.subarray(0, bytesRead);
+      if (header.length < 4) return null;
+      if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) return 'image/jpeg';
+      if (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) return 'image/png';
+      if (
+        header.length >= 12 &&
+        header.toString('ascii', 0, 4) === 'RIFF' &&
+        header.toString('ascii', 8, 12) === 'WEBP'
+      ) {
+        return 'image/webp';
+      }
+      if (header.toString('ascii', 0, 5) === '%PDF-') return 'application/pdf';
+      if (header.length >= 8 && header.toString('ascii', 4, 8) === 'ftyp') return 'video/mp4';
+      return null;
+    } finally {
+      closeSync(fd);
     }
-    if (buf.toString('ascii', 0, 5) === '%PDF-') return 'application/pdf';
-    if (buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp') return 'video/mp4';
-    return null;
   } catch {
     return null;
   }
@@ -166,7 +173,7 @@ export class UploadsController {
 
     const effectiveMime = detectedMime || declaredMime;
     const isPriv = isPrivate === 'true';
-    const fileBuffer = this.uploadsService.readDiskBufferSafe(file.path);
+    const fileBuffer = await this.uploadsService.readDiskBufferAsync(file.path);
 
     // Persist upload metadata + binary fallback for both private and public uploads so Azure restarts never lose images.
     await this.uploadsService.registerFile(

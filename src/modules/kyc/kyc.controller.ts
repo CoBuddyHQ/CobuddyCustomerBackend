@@ -1,6 +1,6 @@
 import {
-  Controller, Get, Post, Body, UseGuards, UseInterceptors, UploadedFile, UploadedFiles,
-  BadRequestException, Param, Res,
+  Controller, Get, Post, Body, Query, UseGuards, UseInterceptors, UploadedFile, UploadedFiles,
+  BadRequestException, Param, Res, HttpCode, HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor, FileFieldsInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
@@ -13,7 +13,7 @@ import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagg
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { KycService } from './kyc.service';
-import { SubmitKycDocumentDto } from './dto/kyc.dto';
+import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 
 const kycStorage = (folder: string) =>
   diskStorage({
@@ -58,6 +58,22 @@ export class KycController {
   @ApiOperation({ summary: 'Get KYC verification status' })
   getStatus(@CurrentCustomer() customer: any) {
     return this.kycService.getStatus(customer.id);
+  }
+
+  @Post('digilocker/initiate')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Create Cashfree DigiLocker V2 Aadhaar consent URL (no raw photo/ID stored)' })
+  startDigiLocker(@CurrentCustomer() customer: any, @Body() dto: StartDigiLockerDto) {
+    return this.kycService.startDigiLockerAadhaar(customer.id, dto);
+  }
+
+  @Get('digilocker/status')
+  @ApiOperation({ summary: 'Check DigiLocker AUTHENTICATED status and verify Aadhaar photo_link in memory only' })
+  getDigiLockerStatus(
+    @CurrentCustomer() customer: any,
+    @Query('verificationId') verificationId?: string,
+  ) {
+    return this.kycService.checkDigiLockerAadhaarStatus(customer.id, verificationId);
   }
 
   @Post('document')

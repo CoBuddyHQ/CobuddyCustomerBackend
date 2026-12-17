@@ -280,4 +280,23 @@ describe('CompanionClientService private companion contract', () => {
     await expect(service.completeSession('booking-1'))
       .rejects.toBeInstanceOf(ServiceUnavailableException);
   });
+
+  it('retries transient 503 once when syncing booking to Admin and returns truthful failure on 409', async () => {
+    process.env.ADMIN_API_URL = 'https://admin.example.test';
+    process.env.INTERNAL_SERVICE_SECRET = 'test-internal-secret-token';
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({ ok: false, status: 503, text: async () => 'temp' } as Response)
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, synced: true }) } as Response);
+
+    const okRes = await service.syncBookingToAdmin({ bookingId: 'bk-1', status: 'pending' });
+    expect(okRes).toMatchObject({ success: true, synced: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 409, text: async () => 'conflict' } as Response);
+    const conflictRes = await service.syncBookingToAdmin({ bookingId: 'bk-2', status: 'cancelled' });
+    expect(conflictRes).toEqual({ success: false, synced: false, status: 409 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

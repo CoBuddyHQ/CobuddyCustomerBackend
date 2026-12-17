@@ -353,3 +353,15 @@ npm run lint
 * **Internal S2S Payment Verification Endpoint**: Added `GET /api/v1/internal/bookings/:id/payment-status` (`InternalServiceGuard`, `X-Internal-Service-Key`) so Companion Backend can authoritatively reconcile booking payment state before session Check-In (unauthenticated requests return `401`).
 * **Downstream Payment Sync Retry**: `PaymentService.confirmBookingPayment` now re-invokes `syncConfirmedBookingDownstream(bookingId)` even when a booking is already marked `completed`/`confirmed`, and logs warnings if downstream Companion sync fails or returns `false`.
 * **Simulated Payments & QA OTP**: Simulated payment bypass (`ALLOW_SIMULATED_PAYMENTS`) is restricted to `NODE_ENV !== 'production'`. QA bypass OTP is currently active on `cobuddy-customer-api-avinash` (`POST /api/v1/auth/send-otp` returned `200`, `otpChannel: "bypass"`).
+
+---
+
+## 11. December 17, 2026 Update — DigiLocker, Upload Performance & FCM Push
+
+* **Cashfree DigiLocker V2 KYC (`AADHAAR`, `PAN`, `DRIVING_LICENSE`)**: Added metadata-only verification flow plus additive SQL migration `20261217190000_kyc_digilocker_meta` (`ALTER TABLE "customer_kyc" ADD COLUMN IF NOT EXISTS "digilockerMeta" JSONB`). Raw Aadhaar numbers, OTPs, and photos are not stored in DB or logs.
+* **Upload Validation & Streaming Fixes**:
+  * Header validation now reads only the first 16 bytes (instead of full-file `readFileSync`), supports Android image-family mismatches and extensionless `content://` photos, and rejects spoofed headers/non-WebP `RIFF`.
+  * `streamPublicFile` / `streamPrivateFile` avoid pulling `BYTEA` blobs when disk files exist, guard missing `createdAt` safely for `ETag` generation, and return `304 Not Modified` on `If-None-Match`.
+  * Configured tunable `pg.Pool` (`DB_POOL_MAX`, default `25`, idle `30s`, connect `10s`).
+* **Google FCM HTTP v1 Push Sender**: Added zero-dependency `FcmService` with cached OAuth2 tokens, `CustomerSetting` preference checks, high-priority Android channels (`cobuddy_bookings`, `cobuddy_chat`, `cobuddy_sessions`, `cobuddy_safety`, `cobuddy_payments`, `cobuddy_kyc`, `cobuddy_notifications`), and post-commit triggers across Booking, Chat, and Session services. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` on Azure to enable live closed-app delivery.
+* **Verification**: `npm run build` exit `0`, Jest **36/36 suites (212/212 tests) PASS**.
