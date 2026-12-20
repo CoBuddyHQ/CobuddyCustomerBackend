@@ -365,3 +365,13 @@ npm run lint
   * Configured tunable `pg.Pool` (`DB_POOL_MAX`, default `25`, idle `30s`, connect `10s`).
 * **Google FCM HTTP v1 Push Sender**: Added zero-dependency `FcmService` with cached OAuth2 tokens, `CustomerSetting` preference checks, high-priority Android channels (`cobuddy_bookings`, `cobuddy_chat`, `cobuddy_sessions`, `cobuddy_safety`, `cobuddy_payments`, `cobuddy_kyc`, `cobuddy_notifications`), and post-commit triggers across Booking, Chat, and Session services. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` on Azure to enable live closed-app delivery.
 * **Verification**: `npm run build` exit `0`, Jest **36/36 suites (212/212 tests) PASS**.
+
+---
+
+## 12. December 20, 2026 Update — Fail-Closed KYC Booking Gate & Awaited Admin Sync (`8ae524b`)
+
+* **Mandatory KYC Gate Before Booking**: `BookingService.createBooking` now enforces fail-closed `customer.kycStatus === 'verified'` (returning `403 KYC_REQUIRED` for unverified or missing customer records).
+* **Awaited Admin Verification Sync**: `KycService.submitSelfie`, `submitDocument`, and `resubmit` now `await` `syncToAdmin`, check `res.ok`, log warnings on failure, and return `adminSynced`.
+* **Tightened Simulated Payment Guard**: `confirmBookingPayment` and both `verifyPayment` simulated-signature branches (booking + wallet top-up) strictly require `NODE_ENV !== 'production' && ALLOW_SIMULATED_PAYMENTS === 'true'`.
+* **Verification**: `booking/` + `kyc/` Jest **7/7 suites (43/43 PASS)**, `payment/` Jest **2/2 suites (23/23 PASS)**; deployed to Azure (`50614869641`).
+* **Paired Apps**: [KoBuddy Customer v1.0.42](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.42) · [KoBuddy Companion v1.0.90](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.90) · [Org README](https://github.com/CoBuddyHQ/.github).
