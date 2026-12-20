@@ -430,6 +430,19 @@ export class BookingService {
         'Safety agreement must be acknowledged before booking.',
       );
     }
+    const customerRecord = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { kycStatus: true },
+    });
+    if (
+      !customerRecord ||
+      String(customerRecord.kycStatus || '').toLowerCase() !== 'verified'
+    ) {
+      throw new ForbiddenException({
+        message: 'Complete KYC verification before booking a companion.',
+        code: 'KYC_REQUIRED',
+      });
+    }
     const isBlocked = await this.prisma.customerBlock.findFirst({
       where: { blockerId: customerId, blockedId: dto.companionId },
     });

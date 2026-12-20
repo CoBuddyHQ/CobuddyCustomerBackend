@@ -446,11 +446,12 @@ export class KycService {
       });
 
       this.logger.log('KYC document evidence stored; syncing to Admin verification queue.');
-      this.syncToAdmin(customerId).catch((err) => {
-        this.logger.warn(`Failed to sync KYC case to Admin: ${err?.message}`);
-      });
+      const adminSynced = await this.syncToAdmin(customerId);
       return {
-        message: 'Document evidence was stored and marked pending.',
+        message: adminSynced
+          ? 'Document evidence was stored and sent to Admin for review.'
+          : 'Document evidence was stored and marked pending (Admin sync pending retry).',
+        adminSynced,
         kyc: { ...kyc, docNumber: maskedDoc },
       };
     } catch (err: any) {
@@ -468,10 +469,11 @@ export class KycService {
       create: { customerId, selfieUrl, status: 'pending', submittedAt: new Date() },
       update: { selfieUrl },
     });
-    this.syncToAdmin(customerId).catch((err) => {
-      this.logger.warn(`Failed to sync selfie to Admin: ${err?.message}`);
-    });
-    return { message: 'Selfie uploaded', kyc: { ...kyc, docNumber: kyc.docNumber ? '****' : null } };
+    const adminSynced = await this.syncToAdmin(customerId);
+    if (!adminSynced) {
+      this.logger.warn(`Customer ${customerId} selfie saved, but Admin review queue sync did not confirm.`);
+    }
+    return { message: 'Selfie uploaded', adminSynced, kyc: { ...kyc, docNumber: kyc.docNumber ? '****' : null } };
   }
 
   async submitLiveness(customerId: string, livenessUrl?: string) {
@@ -503,10 +505,11 @@ export class KycService {
       data: { kycStatus: 'pending' },
     });
 
-    this.syncToAdmin(customerId).catch((err) => {
-      this.logger.warn(`Failed to sync KYC case to Admin during resubmit: ${err?.message}`);
-    });
-    return { message: 'KYC resubmitted' };
+    const adminSynced = await this.syncToAdmin(customerId);
+    if (!adminSynced) {
+      this.logger.warn(`Customer ${customerId} KYC resubmitted, but Admin review queue sync did not confirm.`);
+    }
+    return { message: 'KYC resubmitted', adminSynced };
   }
 
   async updateVerificationStatus(customerId: string, status: string, reason?: string) {
@@ -541,21 +544,21 @@ export class KycService {
     return { success: true, customerId, status: normalizedStatus };
   }
 
-  private async syncToAdmin(customerId: string) {
+  private async syncToAdmin(customerId: string): Promise<boolean> {
     const adminUrl = process.env.ADMIN_API_URL;
     const secret = process.env.INTERNAL_SERVICE_SECRET;
-    if (!adminUrl || !secret) return;
+    if (!adminUrl || !secret) return false;
 
     try {
       const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
       const kyc = await this.findCustomerKycCompat(customerId);
-      if (!customer || !kyc) return;
+      if (!customer || !kyc) return false;
 
       const baseUrl = adminUrl.replace(/\/+$/, '');
       const rawDocType = (kyc.docType || 'AADHAAR').toUpperCase();
       const documentType = rawDocType === 'DRIVING_LICENSE' ? 'DL' : rawDocType;
 
-      await fetch(`${baseUrl}/api/internal/verification/cases/sync`, {
+      const res = await fetch(`${baseUrl}/api/internal/verification/cases/sync`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -574,9 +577,15 @@ export class KycService {
         }),
         signal: AbortSignal.timeout(12000),
       });
+      if (!res.ok) {
+        this.logger.warn(`Admin KYC case sync returned HTTP ${res.status} for customer ${customerId}.`);
+        return false;
+      }
       this.logger.log(`Synced KYC case for customer ${customerId} to Admin verification queue.`);
+      return true;
     } catch (err: any) {
       this.logger.warn(`Failed to sync KYC case to Admin: ${err?.message}`);
+      return false;
     }
   }
 }

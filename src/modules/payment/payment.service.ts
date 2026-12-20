@@ -430,9 +430,12 @@ export class PaymentService {
   }
 
   async confirmBookingPayment(customerId: string, bookingId: string) {
-    if (process.env.NODE_ENV === 'production') {
+    const allowSimulated =
+      process.env.NODE_ENV !== 'production' &&
+      process.env.ALLOW_SIMULATED_PAYMENTS === 'true';
+    if (!allowSimulated) {
       throw new ForbiddenException(
-        'Direct payment confirmation bypass is strictly disabled in production. Payments must be verified through the Razorpay gateway.',
+        'Direct payment confirmation bypass is disabled unless explicitly enabled for non-production testing (ALLOW_SIMULATED_PAYMENTS=true). Payments must be verified through Razorpay.',
       );
     }
     const booking = await this.prisma.customerBooking.findFirst({
@@ -506,9 +509,12 @@ export class PaymentService {
       razorpay_signature === 'simulated_signature' ||
       razorpay_signature === 'dev_bypass'
     ) {
-      if (process.env.NODE_ENV === 'production') {
+      if (
+        process.env.NODE_ENV === 'production' ||
+        process.env.ALLOW_SIMULATED_PAYMENTS !== 'true'
+      ) {
         throw new ForbiddenException(
-          'Simulated payments and bypass signatures are strictly prohibited in production.',
+          'Simulated payments and bypass signatures are disabled unless explicitly enabled for non-production testing.',
         );
       }
       const order = await this.prisma.customerRazorpayOrder.findUnique({
@@ -797,9 +803,12 @@ export class PaymentService {
       razorpay_signature === 'simulated_signature' ||
       razorpay_signature === 'dev_bypass'
     ) {
-      if (process.env.NODE_ENV === 'production') {
+      if (
+        process.env.NODE_ENV === 'production' ||
+        process.env.ALLOW_SIMULATED_PAYMENTS !== 'true'
+      ) {
         throw new ForbiddenException(
-          'Simulated payments and bypass signatures are strictly prohibited in production.',
+          'Simulated payments and bypass signatures are disabled unless explicitly enabled for non-production testing.',
         );
       }
       const order = await this.prisma.customerRazorpayOrder.findUnique({

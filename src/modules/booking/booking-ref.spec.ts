@@ -25,7 +25,13 @@ describe('Short unique bookingRef generation, sanitization & backfill', () => {
     let attempt = 0;
 
     const prismaMock: any = {
-      customer: { findUnique: jest.fn().mockResolvedValue({ name: 'Test Customer', city: 'Mumbai' }) },
+      customer: {
+        findUnique: jest.fn().mockResolvedValue({
+          name: 'Test Customer',
+          city: 'Mumbai',
+          kycStatus: 'verified',
+        }),
+      },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: {
         findFirst: jest.fn().mockResolvedValue(null),

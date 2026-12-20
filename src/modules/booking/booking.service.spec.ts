@@ -1,4 +1,8 @@
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { BookingService } from './booking.service';
 
 describe('BookingService authoritative pricing', () => {
@@ -25,6 +29,7 @@ describe('BookingService authoritative pricing', () => {
 
   it('does not fall back to a client-supplied rate when Companion pricing is unavailable', async () => {
     const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: { findFirst: jest.fn(), create: jest.fn() },
     };
@@ -58,6 +63,7 @@ describe('BookingService authoritative pricing', () => {
 
   it('blocks booking when the companion has no published positive rate', async () => {
     const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: { findFirst: jest.fn(), create: jest.fn() },
     };
@@ -143,11 +149,66 @@ describe('BookingService authoritative pricing', () => {
     expect(companionClient.getCompanionById).not.toHaveBeenCalled();
   });
 
+  it('blocks booking when the customer has not completed KYC verification', async () => {
+    const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'pending' }) },
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: { findFirst: jest.fn(), create: jest.fn() },
+    };
+    const companionClient = { getCompanionById: jest.fn() };
+    const service = new BookingService(prisma as any, companionClient as any);
+
+    await expect(
+      service.createBooking('customer-1', {
+        companionId: 'companion-1',
+        activityId: 'INT-1',
+        activityName: 'Coffee Meetup',
+        venueName: 'Customer selected venue',
+        date: '2027-01-20T00:00:00.000Z',
+        time: '10:00 AM',
+        timeZone: 'UTC',
+        scheduledStart: '2027-01-20T10:00:00.000Z',
+        safetyAcknowledged: true,
+        durationHours: 1,
+      } as any),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(companionClient.getCompanionById).not.toHaveBeenCalled();
+    expect(prisma.customerBooking.create).not.toHaveBeenCalled();
+  });
+
+  it('blocks booking when the customer record cannot be verified', async () => {
+    const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue(null) },
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: { findFirst: jest.fn(), create: jest.fn() },
+    };
+    const companionClient = { getCompanionById: jest.fn() };
+    const service = new BookingService(prisma as any, companionClient as any);
+
+    await expect(
+      service.createBooking('customer-1', {
+        companionId: 'companion-1',
+        activityId: 'INT-1',
+        activityName: 'Coffee Meetup',
+        venueName: 'Customer selected venue',
+        date: '2027-01-20T00:00:00.000Z',
+        time: '10:00 AM',
+        timeZone: 'UTC',
+        scheduledStart: '2027-01-20T10:00:00.000Z',
+        safetyAcknowledged: true,
+        durationHours: 1,
+      } as any),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(companionClient.getCompanionById).not.toHaveBeenCalled();
+    expect(prisma.customerBooking.create).not.toHaveBeenCalled();
+  });
+
   it('rejects inconsistent local date, time, timezone, and scheduled timestamp values', async () => {
     const companionClient = {
       getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 1200 }),
     };
     const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: { findFirst: jest.fn(), create: jest.fn() },
     };
@@ -175,6 +236,7 @@ describe('BookingService authoritative pricing', () => {
       getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 1200 }),
     };
     const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: { findFirst: jest.fn(), create: jest.fn() },
     };
@@ -532,6 +594,7 @@ describe('BookingService Admin sync payload city resolution', () => {
 describe('BookingService quote drift and slot recheck', () => {
   it('throws 409 PRICE_CHANGED when companion rate changes between quote and submit', async () => {
     const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: { create: jest.fn() },
     };
