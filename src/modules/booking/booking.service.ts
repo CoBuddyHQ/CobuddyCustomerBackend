@@ -844,9 +844,9 @@ export class BookingService {
     const isPaid = booking.paymentStatus === 'completed';
     const actualRefundAmount = isPaid ? refundAmount : 0;
     const allowSimulatedRefunds =
-      (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-        process.env.NODE_ENV !== 'production') ||
-      process.env.ALLOW_SIMULATED_REFUNDS === 'true';
+      process.env.NODE_ENV !== 'production' &&
+      (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' ||
+        process.env.ALLOW_SIMULATED_REFUNDS === 'true');
 
     let providerRefundId: string | null = null;
     let refundSourceLabel = 'CoBuddy Wallet';
@@ -1702,8 +1702,8 @@ export class BookingService {
     } else if (status === 'cancelled') {
       const refundOnCompanionCancel =
         booking.paymentStatus === 'completed' &&
-        ((process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-          process.env.NODE_ENV !== 'production') ||
+        process.env.NODE_ENV !== 'production' &&
+        (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' ||
           process.env.ALLOW_SIMULATED_REFUNDS === 'true');
       const refundTotal = refundOnCompanionCancel ? Number(booking.totalAmount || 0) : 0;
 

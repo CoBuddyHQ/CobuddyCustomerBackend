@@ -28,6 +28,73 @@ export class CompanionClientService {
     );
   }
 
+  private normalizeCompanionMediaUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const companionOrigin = this.companionApiUrl.replace(/\/api(\/v\d+)?\/?$/i, '');
+    if (trimmed.startsWith('/')) {
+      return `${companionOrigin}${trimmed}`;
+    }
+    if (/^http:\/\/[^/]+\.azurewebsites\.net/i.test(trimmed)) {
+      return trimmed.replace(/^http:\/\//i, 'https://');
+    }
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?(\/|$)/i.test(trimmed)) {
+      return trimmed.replace(/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i, companionOrigin);
+    }
+    return trimmed;
+  }
+
+  private normalizeCompanionRecordMedia(record: any): any {
+    if (!record || typeof record !== 'object') return record;
+    const next = { ...record };
+    if (typeof next.photoUrl === 'string') {
+      next.photoUrl = this.normalizeCompanionMediaUrl(next.photoUrl) || next.photoUrl;
+    }
+    if (typeof next.avatar === 'string') {
+      next.avatar = this.normalizeCompanionMediaUrl(next.avatar) || next.avatar;
+    }
+    if (Array.isArray(next.photos)) {
+      next.photos = next.photos.map((p: any) =>
+        typeof p === 'string'
+          ? this.normalizeCompanionMediaUrl(p) || p
+          : p && typeof p === 'object' && typeof p.url === 'string'
+            ? { ...p, url: this.normalizeCompanionMediaUrl(p.url) || p.url }
+            : p,
+      );
+    }
+    if (Array.isArray(next.galleryPhotos)) {
+      next.galleryPhotos = next.galleryPhotos.map((p: any) =>
+        typeof p === 'string'
+          ? this.normalizeCompanionMediaUrl(p) || p
+          : p && typeof p === 'object' && typeof p.url === 'string'
+            ? { ...p, url: this.normalizeCompanionMediaUrl(p.url) || p.url }
+            : p,
+      );
+    }
+    return next;
+  }
+
+  private normalizeCompanionMediaPayload(payload: any): any {
+    if (!payload || typeof payload !== 'object') return payload;
+    if (Array.isArray(payload)) {
+      return payload.map((item) => this.normalizeCompanionRecordMedia(item));
+    }
+    if (Array.isArray(payload.companions)) {
+      return {
+        ...payload,
+        companions: payload.companions.map((item: any) => this.normalizeCompanionRecordMedia(item)),
+      };
+    }
+    if (Array.isArray(payload.items)) {
+      return {
+        ...payload,
+        items: payload.items.map((item: any) => this.normalizeCompanionRecordMedia(item)),
+      };
+    }
+    return this.normalizeCompanionRecordMedia(payload);
+  }
+
   private get adminApiUrl(): string {
     return (process.env.ADMIN_API_URL || 'http://localhost:4000').replace(
       /\/+$/,
@@ -101,7 +168,7 @@ export class CompanionClientService {
       }
 
       const json = await res.json();
-      const result = json.data !== undefined ? json.data : json;
+      const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
       this.companionsCache.set(cacheKey, { data: result, expiresAt: Date.now() + 45_000 });
       return result;
     } catch (err: any) {
@@ -141,7 +208,7 @@ export class CompanionClientService {
       }
 
       const json = await res.json();
-      const result = json.data !== undefined ? json.data : json;
+      const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
       this.companionDetailCache.set(companionId, { data: result, expiresAt: Date.now() + 60_000 });
       return result;
     } catch (err: any) {

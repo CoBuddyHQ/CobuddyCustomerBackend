@@ -384,3 +384,12 @@ npm run lint
 * **Auth, KYC, Profile, Safety & Booking Fixes**: Added typed DTOs on `resend-otp`/`logout` and 6-digit OTP regex; strict consent booleans, `DL` alias, `mkdirSync` + orphan cleanup, `image/webp`/`.jfif` alignment, and verified-downgrade `ConflictException` guard in KYC; KYC demographic lock, DOB-vs-age check, explicit consent flag guard, and `emptyToNull` clearable fields in Profile; 3-contact cap/self-phone/duplicate checks in Safety; and `'counter_proposed'` FCM notification trigger in Booking.
 * **Verification**: `tsc --noEmit` exit `0`, Jest **37/37 suites (227/227 tests) PASS**. Pushing to `main` triggers [main_cobuddy-customer-api-avinash.yml](.github/workflows/main_cobuddy-customer-api-avinash.yml).
 * **Dec 21 Sync Note**: Customer Azure API deployed (`50673502550`); paired Companion app updated to forward MSG91 `invisibleVerified` tokens for server-side verification.
+
+---
+
+## 14. December 21, 2026 (Batch 2) — Scoped Razorpay CSP, Refund Guard & Companion Media Origin
+
+* **Razorpay Hosted Checkout CSP (`src/main.ts`)**: Scoped relaxed `Content-Security-Policy` strictly to `/api/v1/payments/checkout` so `https://checkout.razorpay.com` executes cleanly in the system browser without weakening global API CSP.
+* **Production Refund Guard (`booking.service.ts`)**: Added `NODE_ENV !== 'production'` check on `ALLOW_SIMULATED_REFUNDS` in both customer- and companion-initiated cancellation handlers.
+* **Companion Media Origin Normalization (`companion-client.service.ts`)**: Resolved relative `/uploads/public/...` and localhost URLs on `photoUrl`/`photos`/`galleryPhotos` against `COMPANION_API_URL` instead of Customer Backend origin.
+* **Verification**: `tsc --noEmit` exit `0`; `payment/` + `booking/` Jest **6/6 suites (54/54 PASS)**. Published apps: [Customer v1.0.43](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.43) · [Companion v1.0.94](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.94).
