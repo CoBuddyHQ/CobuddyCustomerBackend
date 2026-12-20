@@ -1772,7 +1772,7 @@ export class BookingService {
       include: { sessions: true },
     });
 
-    if (['accepted', 'declined', 'cancelled', 'expired', 'completed', 'counter_offer'].includes(status)) {
+    if (['accepted', 'declined', 'cancelled', 'expired', 'completed', 'counter_proposed', 'counter_offer'].includes(status)) {
       const pushMetaByStatus: Record<string, { title: string; body: string; category: string; route: string }> = {
         accepted: {
           title: 'Booking Accepted! 🎉',
@@ -1803,6 +1803,12 @@ export class BookingService {
           body: `Your session with ${booking.companionName || 'your companion'} is complete. Tap to leave a review.`,
           category: 'session',
           route: 'CompanionReviewScreen',
+        },
+        counter_proposed: {
+          title: 'New Time Proposed',
+          body: `${booking.companionName || 'Your companion'} sent a counter-offer for your booking.`,
+          category: 'booking',
+          route: 'BookingDetailScreen',
         },
         counter_offer: {
           title: 'New Time Proposed',

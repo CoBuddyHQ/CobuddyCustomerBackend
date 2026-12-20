@@ -1,8 +1,9 @@
-import { Injectable, BadRequestException, NotFoundException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
+import { Injectable, BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
+import { normalizeKycDocType, validateKycDocNumber } from '../../common/utils/field-validation.util';
 
 @Injectable()
 export class KycService {
@@ -51,7 +52,7 @@ export class KycService {
 
   async authorizeFile(customerId: string, folder: string, filename: string) {
     if (!['documents', 'selfies', 'liveness'].includes(folder) ||
-      !/^[a-f0-9-]{36}\.(jpe?g|png|mp4|mov)$/i.test(filename)) {
+      !/^[a-f0-9-]{36}\.(jpe?g|jfif|png|webp|mp4|mov)$/i.test(filename)) {
       throw new NotFoundException('Document not found');
     }
     const record = await this.findCustomerKycCompat(customerId);
@@ -120,14 +121,20 @@ export class KycService {
     }
 
     const rawDocType = String(dto.documentType || 'AADHAAR').toUpperCase();
-    const docType = rawDocType === 'DRIVING_LICENCE' ? 'DRIVING_LICENSE' : (rawDocType as 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE');
+    const docType = rawDocType === 'DRIVING_LICENCE' || rawDocType === 'DL'
+      ? 'DRIVING_LICENSE'
+      : (rawDocType as 'AADHAAR' | 'PAN' | 'DRIVING_LICENSE');
 
     const existing = await this.findCustomerKycCompat(customerId);
     const existingDl = (existing as any)?.digilockerMeta;
+    const existingDlType = existingDl?.documentType === 'DRIVING_LICENCE' || existingDl?.documentType === 'DL'
+      ? 'DRIVING_LICENSE'
+      : existingDl?.documentType;
     if (
       existingDl?.status === 'VERIFIED' &&
       (existingDl?.documentFetched === true || existingDl?.photoFetched === true) &&
-      existingDl?.environment === 'production'
+      existingDl?.environment === 'production' &&
+      (!existingDlType || existingDlType === docType)
     ) {
       return {
         provider: existingDl.provider,
@@ -261,7 +268,7 @@ export class KycService {
       };
       await this.prisma.customerKyc.upsert({
         where: { customerId },
-        create: { customerId, docType: 'AADHAAR', digilockerMeta: nextMeta } as any,
+        create: { customerId, docType: storedDocType === 'DRIVING_LICENSE' ? 'DL' : storedDocType, digilockerMeta: nextMeta } as any,
         update: { digilockerMeta: nextMeta } as any,
       });
       return {
@@ -396,14 +403,43 @@ export class KycService {
     backDocUrl?: string,
   ) {
     try {
-      const rawType = (dto.docType || dto.documentType || 'AADHAAR').toUpperCase();
-      const docType = rawType === 'DRIVING_LICENSE' ? 'DL' : rawType;
-      const rawDocNum = dto.docNumber || dto.documentNumber;
-      if (!rawDocNum || !rawDocNum.trim()) {
-        throw new BadRequestException('Document number is required');
+      const existingCustomer = await this.prisma.customer?.findUnique?.({
+        where: { id: customerId },
+        select: { kycStatus: true },
+      });
+      if (existingCustomer?.kycStatus === 'verified') {
+        throw new ConflictException('Identity is already verified and cannot be overwritten.');
       }
-      const docNumber = rawDocNum.trim();
-      const legalName = dto.legalName.trim();
+
+      const primaryType = normalizeKycDocType(dto.docType);
+      const aliasType = normalizeKycDocType(dto.documentType);
+      if (dto.docType && dto.documentType && primaryType !== aliasType) {
+        throw new BadRequestException('Conflicting document types supplied.');
+      }
+      const docType = primaryType || aliasType;
+      if (!docType) {
+        throw new BadRequestException('Select a valid identity document type.');
+      }
+
+      const rawNumPrimary = (dto.docNumber || '').trim();
+      const rawNumAlias = (dto.documentNumber || '').trim();
+      if (
+        rawNumPrimary &&
+        rawNumAlias &&
+        rawNumPrimary.replace(/[\s-]/g, '').toUpperCase() !== rawNumAlias.replace(/[\s-]/g, '').toUpperCase()
+      ) {
+        throw new BadRequestException('Conflicting document numbers supplied.');
+      }
+      const rawDocNum = rawNumPrimary || rawNumAlias;
+      const validatedDoc = validateKycDocNumber(docType, rawDocNum);
+      if (validatedDoc.error) {
+        throw new BadRequestException(validatedDoc.error);
+      }
+      const docNumber = validatedDoc.normalized;
+      const legalName = (dto.legalName || '').trim();
+      if (legalName.length < 2 || legalName.length > 100) {
+        throw new BadRequestException('Enter your full legal name (2–100 characters) as shown on the ID.');
+      }
 
       const finalFront = frontDocUrl;
       if (!finalFront) {
@@ -493,6 +529,13 @@ export class KycService {
   }
 
   async resubmit(customerId: string) {
+    const existingCustomer = await this.prisma.customer?.findUnique?.({
+      where: { id: customerId },
+      select: { kycStatus: true },
+    });
+    if (existingCustomer?.kycStatus === 'verified') {
+      throw new ConflictException('Identity is already verified and does not need resubmission.');
+    }
     const kyc = await this.findCustomerKycCompat(customerId);
     if (!kyc) throw new BadRequestException('No KYC record found');
 

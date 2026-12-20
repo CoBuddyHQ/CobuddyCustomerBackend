@@ -1,5 +1,6 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { normalizeE164Phone } from '../../common/utils/field-validation.util';
 
 @Injectable()
 export class SafetyService {
@@ -138,8 +139,30 @@ export class SafetyService {
   }
 
   async addTrustedContact(customerId: string, data: { name: string; phone: string; relationship: string }) {
+    const normalizedPhone = normalizeE164Phone(data.phone);
+    if (!normalizedPhone) {
+      throw new BadRequestException('Enter a valid phone number with country code or 10-digit Indian mobile.');
+    }
+    const [existingContacts, owner] = await Promise.all([
+      this.prisma.customerTrustedContact.findMany({ where: { customerId } }),
+      this.prisma.customer?.findUnique?.({ where: { id: customerId }, select: { phone: true } }),
+    ]);
+    if (existingContacts.length >= 3) {
+      throw new BadRequestException('You can add up to 3 trusted contacts.');
+    }
+    if (owner?.phone && normalizeE164Phone(owner.phone) === normalizedPhone) {
+      throw new BadRequestException('You cannot add your own phone number as a trusted contact.');
+    }
+    if (existingContacts.some((c) => normalizeE164Phone(c.phone) === normalizedPhone)) {
+      throw new ConflictException('This phone number is already saved as a trusted contact.');
+    }
     return this.prisma.customerTrustedContact.create({
-      data: { customerId, ...data },
+      data: {
+        customerId,
+        name: data.name.trim(),
+        phone: normalizedPhone,
+        relationship: data.relationship.trim(),
+      },
     });
   }
 
@@ -153,9 +176,30 @@ export class SafetyService {
     });
     if (!contact) throw new NotFoundException('Contact not found');
 
+    const updateData: Partial<{ name: string; phone: string; relationship: string }> = {};
+    if (data.name !== undefined) updateData.name = data.name.trim();
+    if (data.relationship !== undefined) updateData.relationship = data.relationship.trim();
+    if (data.phone !== undefined) {
+      const normalizedPhone = normalizeE164Phone(data.phone);
+      if (!normalizedPhone) {
+        throw new BadRequestException('Enter a valid phone number with country code or 10-digit Indian mobile.');
+      }
+      const [existingContacts, owner] = await Promise.all([
+        this.prisma.customerTrustedContact.findMany({ where: { customerId } }),
+        this.prisma.customer?.findUnique?.({ where: { id: customerId }, select: { phone: true } }),
+      ]);
+      if (owner?.phone && normalizeE164Phone(owner.phone) === normalizedPhone) {
+        throw new BadRequestException('You cannot add your own phone number as a trusted contact.');
+      }
+      if (existingContacts.some((c) => c.id !== contactId && normalizeE164Phone(c.phone) === normalizedPhone)) {
+        throw new ConflictException('This phone number is already saved as a trusted contact.');
+      }
+      updateData.phone = normalizedPhone;
+    }
+
     return this.prisma.customerTrustedContact.update({
       where: { id: contactId },
-      data,
+      data: updateData,
     });
   }
 

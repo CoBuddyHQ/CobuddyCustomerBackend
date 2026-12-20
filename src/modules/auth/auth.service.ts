@@ -20,6 +20,7 @@ import {
   isTestOtpAllowed,
 } from '../../common/utils/otp-test.util';
 import { verifyMsg91AccessToken } from '../../common/utils/msg91.util';
+import { extractCountryCode, normalizeE164Phone } from '../../common/utils/field-validation.util';
 
 @Injectable()
 export class AuthService {
@@ -32,9 +33,8 @@ export class AuthService {
 
   // ── SEND OTP ──────────────────────────────────────────────────────────────
   async sendOtp(dto: SendOtpDto) {
-    const { phone } = dto;
-    const normalized = normalizePhone(phone);
-    if (!normalized || normalized.length < 10) {
+    const phone = normalizeE164Phone(dto.phone);
+    if (!phone) {
       throw new BadRequestException('Invalid phone number format');
     }
 
@@ -75,7 +75,11 @@ export class AuthService {
 
   // ── VERIFY OTP ────────────────────────────────────────────────────────────
   async verifyOtp(dto: VerifyOtpDto, deviceInfo?: string, ipAddress?: string) {
-    const { phone, otp, msg91AccessToken } = dto;
+    const phone = normalizeE164Phone(dto.phone);
+    if (!phone) {
+      throw new BadRequestException('Invalid phone number format');
+    }
+    const { otp, msg91AccessToken } = dto;
 
     if (msg91AccessToken && msg91AccessToken.trim()) {
       await verifyMsg91AccessToken(msg91AccessToken.trim(), phone);
@@ -180,7 +184,7 @@ export class AuthService {
       customer = await this.prisma.customer.create({
         data: {
           phone,
-          countryCode: dto.phone.startsWith('+') ? dto.phone.slice(0, dto.phone.length - 10) : '+91',
+          countryCode: extractCountryCode(phone, '+91'),
         },
       });
 

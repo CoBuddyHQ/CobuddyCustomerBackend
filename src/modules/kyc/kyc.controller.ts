@@ -4,9 +4,9 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor, FileFieldsInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
-import { extname } from 'path';
+import { extname, join } from 'path';
+import { existsSync, mkdirSync, unlinkSync } from 'fs';
 import { randomUUID } from 'crypto';
-import { join } from 'path';
 import type { Response } from 'express';
 import { validateUpload } from '../../common/utils/upload-content.util';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagger';
@@ -17,13 +17,31 @@ import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 
 const kycStorage = (folder: string) =>
   diskStorage({
-    destination: `./uploads/kyc/${folder}`,
-    filename: (req: any, file: any, cb: any) => cb(null, `${randomUUID()}${extname(file.originalname)}`),
+    destination: (_req: any, _file: any, cb: any) => {
+      const dir = `./uploads/kyc/${folder}`;
+      if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+      cb(null, dir);
+    },
+    filename: (req: any, file: any, cb: any) => {
+      const rawExt = extname(file.originalname || '').toLowerCase();
+      const mime = String(file.mimetype || '').trim().toLowerCase();
+      const extMap: Record<string, string> = {
+        'image/jpeg': '.jpg',
+        'image/jpg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp',
+      };
+      const ext = ['.jpg', '.jpeg', '.jfif', '.png', '.webp'].includes(rawExt)
+        ? rawExt
+        : extMap[mime] || rawExt || '.jpg';
+      cb(null, `${randomUUID()}${ext}`);
+    },
   });
 
 const imageFileFilter = (_req: any, file: any, callback: any) => {
-  if (!['image/jpeg', 'image/png'].includes(file.mimetype)) {
-    callback(new BadRequestException('Only JPEG and PNG image files are accepted.'), false);
+  const mime = String(file.mimetype || '').trim().toLowerCase();
+  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime)) {
+    callback(new BadRequestException('Only JPEG, PNG, and WebP image files are accepted.'), false);
     return;
   }
   callback(null, true);
@@ -100,8 +118,13 @@ export class KycController {
     if (back) validateUpload(back, true);
     if (!front) throw new BadRequestException('A real front document image is required.');
     const rawType = (dto.docType || dto.documentType || '').toUpperCase();
-    const requiresBack = ['AADHAAR', 'DL', 'DRIVING_LICENSE', 'VOTER_ID'].includes(rawType);
-    if (requiresBack && !back) throw new BadRequestException('A real back document image is required.');
+    const requiresBack = ['AADHAAR', 'DL', 'DRIVING_LICENSE', 'DRIVING_LICENCE', 'VOTER_ID'].includes(rawType);
+    if (requiresBack && !back) {
+      if (front.path) {
+        try { unlinkSync(front.path); } catch { /* Already cleaned up. */ }
+      }
+      throw new BadRequestException('A real back document image is required.');
+    }
     const frontDocUrl = `/api/v1/kyc/files/documents/${front.filename}`;
     const backDocUrl = back ? `/api/v1/kyc/files/documents/${back.filename}` : undefined;
     return this.kycService.submitDocument(customer.id, dto, frontDocUrl, backDocUrl);

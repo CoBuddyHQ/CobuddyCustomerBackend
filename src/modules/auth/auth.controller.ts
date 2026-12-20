@@ -11,7 +11,7 @@ import {
 import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from './auth.service';
-import { SendOtpDto, VerifyOtpDto, RefreshTokenDto } from './dto/auth.dto';
+import { SendOtpDto, VerifyOtpDto, RefreshTokenDto, LogoutDto } from './dto/auth.dto';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import type { Request } from 'express';
@@ -43,7 +43,7 @@ export class AuthController {
   @Post('resend-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Resend OTP (strict rate limit)' })
-  resendOtp(@Body() body: { phone: string }) {
+  resendOtp(@Body() body: SendOtpDto) {
     return this.authService.resendOtp(body.phone);
   }
 
@@ -59,8 +59,8 @@ export class AuthController {
   @ApiBearerAuth('customer-jwt')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Logout from current device' })
-  logout(@CurrentCustomer() customer: any, @Body() body: { refreshToken?: string }) {
-    return this.authService.logout(customer.id, body.refreshToken);
+  logout(@CurrentCustomer() customer: any, @Body() body?: LogoutDto) {
+    return this.authService.logout(customer.id, body?.refreshToken);
   }
 
   @Post('logout-all')

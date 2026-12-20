@@ -24,7 +24,13 @@ import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { ProfileService } from './profile.service';
 import { UploadsService } from '../uploads/uploads.service';
-import { UpdateProfileDto, CompleteOnboardingDto, SubmitLegalConsentDto } from './dto/profile.dto';
+import {
+  UpdateProfileDto,
+  CompleteOnboardingDto,
+  SubmitLegalConsentDto,
+  UpdateLocationDto,
+  UpdateInterestsDto,
+} from './dto/profile.dto';
 
 function buildProfileMediaOrigin(req: any): string {
   const configuredBase = (process.env.PUBLIC_MEDIA_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -195,13 +201,13 @@ export class ProfileController {
 
   @Patch('location')
   @ApiOperation({ summary: 'Update customer location coordinates & city' })
-  updateLocation(@CurrentCustomer() customer: any, @Body() body: any) {
+  updateLocation(@CurrentCustomer() customer: any, @Body() body: UpdateLocationDto) {
     return this.profileService.updateLocation(customer.id, body);
   }
 
   @Post('location')
   @ApiOperation({ summary: 'Set customer location coordinates & city' })
-  setLocation(@CurrentCustomer() customer: any, @Body() body: any) {
+  setLocation(@CurrentCustomer() customer: any, @Body() body: UpdateLocationDto) {
     return this.profileService.updateLocation(customer.id, body);
   }
 
@@ -213,7 +219,7 @@ export class ProfileController {
 
   @Patch('interests')
   @ApiOperation({ summary: 'Save onboarding or profile selected interests' })
-  updateInterests(@CurrentCustomer() customer: any, @Body() body: { interests: string[] }) {
+  updateInterests(@CurrentCustomer() customer: any, @Body() body: UpdateInterestsDto) {
     return this.profileService.updateInterests(customer.id, body.interests);
   }
 }

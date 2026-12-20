@@ -14,6 +14,10 @@ import {
   SubmitLegalConsentDto,
   AcceptedPolicyItemDto,
 } from './dto/profile.dto';
+import {
+  calculateExactAge,
+  parseStrictDdMmYyyy,
+} from '../../common/utils/field-validation.util';
 
 @Injectable()
 export class ProfileService {
@@ -47,19 +51,68 @@ export class ProfileService {
   async updateProfile(customerId: string, dto: UpdateProfileDto) {
     const existing = await this.prisma.customer.findUnique({
       where: { id: customerId },
-      select: { isOnboardingComplete: true, onboardingStep: true },
+      select: {
+        isOnboardingComplete: true,
+        onboardingStep: true,
+        kycStatus: true,
+        name: true,
+        dob: true,
+        age: true,
+        gender: true,
+      },
     });
+
+    if (existing?.kycStatus === 'verified') {
+      const triesChangingLockedField =
+        (dto.name !== undefined && dto.name !== existing.name) ||
+        (dto.dob !== undefined && dto.dob !== existing.dob) ||
+        (dto.age !== undefined && dto.age !== existing.age) ||
+        (dto.gender !== undefined && dto.gender !== existing.gender);
+      if (triesChangingLockedField) {
+        throw new ConflictException(
+          'Legal name, date of birth, age, and gender are locked after KYC verification. Contact support to request a correction.',
+        );
+      }
+    }
+
+    let computedAgeFromDob: number | undefined;
+    if (dto.dob !== undefined) {
+      const parsedDob = parseStrictDdMmYyyy(dto.dob);
+      if (!parsedDob) {
+        throw new BadRequestException('Enter a valid date of birth in DD/MM/YYYY format.');
+      }
+      computedAgeFromDob = calculateExactAge(parsedDob);
+      if (computedAgeFromDob < 18 || computedAgeFromDob > 120) {
+        throw new BadRequestException('You must be at least 18 years old to use KoBuddy.');
+      }
+      if (dto.age !== undefined && dto.age !== computedAgeFromDob) {
+        throw new BadRequestException('Entered age does not match your date of birth.');
+      }
+    } else if (dto.age !== undefined && existing?.dob) {
+      const existingDob = parseStrictDdMmYyyy(existing.dob);
+      if (existingDob && calculateExactAge(existingDob) !== dto.age) {
+        throw new BadRequestException('Entered age does not match your saved date of birth.');
+      }
+    }
+
+    const effectiveAge = dto.age ?? computedAgeFromDob;
+    const earlySteps = new Set([undefined, null, 'legal_consent', 'location', 'notification', 'profile_setup']);
+    const shouldAdvanceToInterests =
+      !existing?.isOnboardingComplete &&
+      existing?.onboardingStep !== 'completed' &&
+      earlySteps.has(existing?.onboardingStep as any);
+
     const customer = await this.prisma.customer.update({
       where: { id: customerId },
       data: {
         ...(dto.name !== undefined && { name: dto.name }),
         ...(dto.bio !== undefined && { bio: dto.bio }),
-        ...(dto.age !== undefined && { age: dto.age }),
+        ...(effectiveAge !== undefined && { age: effectiveAge }),
         ...(dto.dob !== undefined && { dob: dto.dob }),
         ...(dto.gender !== undefined && { gender: dto.gender }),
         ...(dto.city !== undefined && { city: dto.city }),
         ...(dto.photoUrl !== undefined && { photoUrl: dto.photoUrl }),
-        ...(existing?.isOnboardingComplete ? {} : { onboardingStep: 'interests' }),
+        ...(shouldAdvanceToInterests ? { onboardingStep: 'interests' } : {}),
       },
       include: { settings: true, wallet: true },
     });
@@ -196,11 +249,17 @@ export class ProfileService {
   }
 
   async updateInterests(customerId: string, interests: string[]) {
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { isOnboardingComplete: true, onboardingStep: true },
+    });
+    const shouldAdvanceStep =
+      !existing?.isOnboardingComplete && existing?.onboardingStep !== 'completed';
     const customer = await this.prisma.customer.update({
       where: { id: customerId },
-      data: { 
+      data: {
         interests,
-        onboardingStep: 'safety_tutorial',
+        ...(shouldAdvanceStep ? { onboardingStep: 'safety_tutorial' } : {}),
       },
     });
     return { success: true, message: 'Interests updated successfully', interests: customer.interests };
@@ -274,14 +333,25 @@ export class ProfileService {
     });
     if (!existing) throw new NotFoundException('Customer not found');
 
+    const hasExplicitRejection =
+      dto?.tosAccepted === false ||
+      dto?.privacyAccepted === false ||
+      dto?.safetyAgreementAccepted === false ||
+      dto?.communityGuidelinesAccepted === false;
+    if (hasExplicitRejection) {
+      throw new BadRequestException(
+        'All required Terms of Service, Privacy Policy, and Safety Agreement items must be accepted.',
+      );
+    }
+
     const allFlag = dto?.allAccepted === true;
     const tosAccepted = allFlag || dto?.tosAccepted === true;
     const privacyAccepted = allFlag || dto?.privacyAccepted === true;
     const safetyAgreementAccepted = allFlag || dto?.safetyAgreementAccepted === true;
     const communityGuidelinesAccepted =
       allFlag ||
-      (dto?.communityGuidelinesAccepted !== false &&
-        (dto?.communityGuidelinesAccepted === true || (tosAccepted && privacyAccepted && safetyAgreementAccepted)));
+      dto?.communityGuidelinesAccepted === true ||
+      (tosAccepted && privacyAccepted && safetyAgreementAccepted);
 
     if (!tosAccepted || !privacyAccepted || !safetyAgreementAccepted || !communityGuidelinesAccepted) {
       throw new BadRequestException(

@@ -213,4 +213,34 @@ describe('ProfileService submitLegalConsent', () => {
     const includeArg = findUnique.mock.calls[0]?.[0]?.include;
     expect(includeArg?.kyc).toBeUndefined();
   });
+
+  it('updateInterests does not overwrite onboardingStep once onboarding is complete', async () => {
+    const findUnique = jest.fn().mockResolvedValue({
+      isOnboardingComplete: true,
+      onboardingStep: 'completed',
+    });
+    const update = jest.fn().mockResolvedValue({ interests: ['coffee'] });
+    const service = new ProfileService({ customer: { findUnique, update } } as unknown as PrismaService);
+
+    await service.updateInterests('cust-1', ['coffee']);
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'cust-1' },
+      data: { interests: ['coffee'] },
+    });
+  });
+
+  it('updateInterests advances onboardingStep to safety_tutorial during onboarding', async () => {
+    const findUnique = jest.fn().mockResolvedValue({
+      isOnboardingComplete: false,
+      onboardingStep: 'interests',
+    });
+    const update = jest.fn().mockResolvedValue({ interests: ['coffee'] });
+    const service = new ProfileService({ customer: { findUnique, update } } as unknown as PrismaService);
+
+    await service.updateInterests('cust-1', ['coffee']);
+    expect(update).toHaveBeenCalledWith({
+      where: { id: 'cust-1' },
+      data: { interests: ['coffee'], onboardingStep: 'safety_tutorial' },
+    });
+  });
 });

@@ -4,10 +4,13 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Matches,
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { trimStringTransform } from '../../../common/utils/field-validation.util';
 
 export class TriggerSosDto {
   @ApiPropertyOptional()
@@ -28,18 +31,23 @@ export class TriggerSosDto {
 
 export class CreateTrustedContactDto {
   @ApiProperty()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
+  @MinLength(2)
   @MaxLength(80)
   name: string;
 
   @ApiProperty()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
   @MaxLength(20)
+  @Matches(/^\+?[0-9\s().-]{10,20}$/, { message: 'Enter a valid phone number.' })
   phone: string;
 
   @ApiProperty()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)
@@ -49,20 +57,25 @@ export class CreateTrustedContactDto {
 export class UpdateTrustedContactDto {
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
+  @MinLength(2)
   @MaxLength(80)
   name?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
   @MaxLength(20)
+  @Matches(/^\+?[0-9\s().-]{10,20}$/, { message: 'Enter a valid phone number.' })
   phone?: string;
 
   @ApiPropertyOptional()
   @IsOptional()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)
@@ -86,6 +99,7 @@ export class CreateIncidentReportDto {
   incidentType?: string;
 
   @ApiProperty()
+  @Transform(trimStringTransform)
   @IsString()
   @IsNotEmpty()
   @MinLength(5)

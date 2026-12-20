@@ -374,4 +374,12 @@ npm run lint
 * **Awaited Admin Verification Sync**: `KycService.submitSelfie`, `submitDocument`, and `resubmit` now `await` `syncToAdmin`, check `res.ok`, log warnings on failure, and return `adminSynced`.
 * **Tightened Simulated Payment Guard**: `confirmBookingPayment` and both `verifyPayment` simulated-signature branches (booking + wallet top-up) strictly require `NODE_ENV !== 'production' && ALLOW_SIMULATED_PAYMENTS === 'true'`.
 * **Verification**: `booking/` + `kyc/` Jest **7/7 suites (43/43 PASS)**, `payment/` Jest **2/2 suites (23/23 PASS)**; deployed to Azure (`50614869641`).
-* **Paired Apps**: [KoBuddy Customer v1.0.42](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.42) · [KoBuddy Companion v1.0.90](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.90) · [Org README](https://github.com/CoBuddyHQ/.github).
+* **Paired Apps**: [KoBuddy Customer v1.0.42](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.42) · [KoBuddy Companion v1.0.92](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.92) · [Org README](https://github.com/CoBuddyHQ/.github).
+
+---
+
+## 13. December 21, 2026 Update — Validation Audit, Auth/KYC/Profile/Safety Guards & Counter FCM
+
+* **Shared Field Validation (`src/common/utils/field-validation.util.ts`)**: Added strict boolean/trim transforms, E.164 normalization, 7-country code extraction, strict `DD/MM/YYYY` parsing & exact age check, and leading-zero-preserving KYC document format validation (Aadhaar/VID/PAN/DL/Passport/Voter ID) with unit specs (`field-validation.spec.ts`).
+* **Auth, KYC, Profile, Safety & Booking Fixes**: Added typed DTOs on `resend-otp`/`logout` and 6-digit OTP regex; strict consent booleans, `DL` alias, `mkdirSync` + orphan cleanup, `image/webp`/`.jfif` alignment, and verified-downgrade `ConflictException` guard in KYC; KYC demographic lock, DOB-vs-age check, explicit consent flag guard, and `emptyToNull` clearable fields in Profile; 3-contact cap/self-phone/duplicate checks in Safety; and `'counter_proposed'` FCM notification trigger in Booking.
+* **Verification**: `tsc --noEmit` exit `0`, Jest **37/37 suites (227/227 tests) PASS**. Pushing to `main` triggers [main_cobuddy-customer-api-avinash.yml](.github/workflows/main_cobuddy-customer-api-avinash.yml).
