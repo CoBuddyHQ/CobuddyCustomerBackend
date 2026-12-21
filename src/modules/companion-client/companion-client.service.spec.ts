@@ -4,7 +4,11 @@ import { CompanionClientService } from './companion-client.service';
 describe('CompanionClientService campaigns', () => {
   const previousAdminApiUrl = process.env.ADMIN_API_URL;
   const previousInternalSecret = process.env.INTERNAL_SERVICE_SECRET;
-  const service = new CompanionClientService();
+  let service: CompanionClientService;
+
+  beforeEach(() => {
+    service = new CompanionClientService();
+  });
 
   afterEach(() => {
     jest.restoreAllMocks();
