@@ -172,14 +172,9 @@ export class ChatController {
         | 'call_missed'
         | 'call_cancel'
         | 'call_expired'
-        | 'call_video_toggle'
-        | 'call_upgrade_request'
-        | 'call_upgrade_accept'
-        | 'call_upgrade_decline'
         | 'webrtc_offer'
         | 'webrtc_answer'
         | 'webrtc_ice';
-      callType?: 'audio' | 'video';
       bookingId?: string;
       data?: any;
     },

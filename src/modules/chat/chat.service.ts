@@ -1291,7 +1291,6 @@ export class ChatService {
       callId: string;
       event: string;
       bookingId?: string;
-      callType?: 'audio' | 'video';
       data?: any;
     },
   ) {
@@ -1347,11 +1346,9 @@ export class ChatService {
       }
     }
 
-    const callType: 'audio' | 'video' = payload.callType === 'video' ? 'video' : 'audio';
     const signal = {
       callId: payload.callId,
       event: payload.event,
-      callType,
       bookingId: payload.bookingId || conv.bookingId || undefined,
       conversationId: conv.id,
       companionId: conv.companionId || undefined,
