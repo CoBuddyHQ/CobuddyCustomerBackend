@@ -393,3 +393,12 @@ npm run lint
 * **Production Refund Guard (`booking.service.ts`)**: Added `NODE_ENV !== 'production'` check on `ALLOW_SIMULATED_REFUNDS` in both customer- and companion-initiated cancellation handlers.
 * **Companion Media Origin Normalization (`companion-client.service.ts`)**: Resolved relative `/uploads/public/...` and localhost URLs on `photoUrl`/`photos`/`galleryPhotos` against `COMPANION_API_URL` instead of Customer Backend origin.
 * **Verification**: `tsc --noEmit` exit `0`; `payment/` + `booking/` Jest **6/6 suites (54/54 PASS)**. Azure deploy: `50679541015` (**success**). Published apps: [Customer v1.0.44](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.44) · [Companion v1.0.99](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.99) (run `50729446166` **success**).
+
+
+---
+
+## 15. December 21, 2026 (Batch 3) — Call Signaling Guards, `read_only` Block & Expiry
+
+* **Completed-Booking Call Block & Cleanup (`chat.service.ts`)**: Blocked call initiation on `read_only` (completed) conversations alongside `closed`; moved pending-call cleanup after authorization checks; cleared pending calls on `call_missed`, `call_cancel`, and `call_expired`; and attached `expiresAt` (`+45s`) to inbound `call_initiate` signals.
+* **Verification**: `tsc --noEmit` exit `0`; `chat/` Jest **2/2 suites (4/4 tests) PASS**. Paired published APKs: [Customer v1.0.48](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.48) · [Companion v1.0.101](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.101) *(next builds queued from Batch 3 pushes)*.
+* **External Infra Pending**: `TURN_URLS`/`TURN_USERNAME`/`TURN_CREDENTIAL` (cellular NAT traversal) and `FIREBASE_*` + `google-services.json` (killed-app FCM call wake-up).

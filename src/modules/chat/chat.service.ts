@@ -973,13 +973,6 @@ export class ChatService {
       throw new BadRequestException('callId and event are required');
     }
 
-    if (['call_accept', 'call_decline', 'call_end', 'call_busy'].includes(payload.event)) {
-      const existing = this.pendingInboundCalls.get(sender.id);
-      if (existing && (!payload.callId || existing.signal?.callId === payload.callId)) {
-        this.pendingInboundCalls.delete(sender.id);
-      }
-    }
-
     let conv = await this.prisma.customerConversation.findUnique({
       where: { id: targetId },
     });
@@ -1005,8 +998,14 @@ export class ChatService {
     if (conv.customerId !== sender.id) {
       throw new ForbiddenException('Not authorized for this call');
     }
-    if (conv.status === 'closed') {
-      throw new BadRequestException('Calls are unavailable on cancelled bookings.');
+    if (conv.status === 'closed' || conv.status === 'read_only') {
+      throw new BadRequestException('Calls are unavailable on completed or cancelled bookings.');
+    }
+    if (['call_accept', 'call_decline', 'call_end', 'call_busy', 'call_missed', 'call_cancel', 'call_expired'].includes(payload.event)) {
+      const existing = this.pendingInboundCalls.get(sender.id);
+      if (existing && (!payload.callId || existing.signal?.callId === payload.callId)) {
+        this.pendingInboundCalls.delete(sender.id);
+      }
     }
     if (conv.companionId && conv.customerId) {
       const isBlocked = await this.prisma.customerBlock.findFirst({
@@ -1112,19 +1111,23 @@ export class ChatService {
     }
 
     const ev = body.signal?.event;
+    const signalWithExpiry =
+      ev === 'call_initiate' && !body.signal.expiresAt
+        ? { ...body.signal, expiresAt: new Date(Date.now() + 45_000).toISOString() }
+        : body.signal;
     if (ev === 'call_initiate') {
       this.pendingInboundCalls.set(customerId, {
-        signal: body.signal,
+        signal: signalWithExpiry,
         expiresAt: Date.now() + 45_000,
       });
-    } else if (ev === 'call_accept' || ev === 'call_decline' || ev === 'call_end' || ev === 'call_busy') {
+    } else if (['call_accept', 'call_decline', 'call_end', 'call_busy', 'call_missed', 'call_cancel', 'call_expired'].includes(ev)) {
       const existing = this.pendingInboundCalls.get(customerId);
       if (existing && (!body.signal?.callId || existing.signal?.callId === body.signal.callId)) {
         this.pendingInboundCalls.delete(customerId);
       }
     }
 
-    this.chatGateway.emitCallSignalToUser(customerId, body.signal);
+    this.chatGateway.emitCallSignalToUser(customerId, signalWithExpiry);
     return { delivered: true, customerId, event: ev };
   }
 }
