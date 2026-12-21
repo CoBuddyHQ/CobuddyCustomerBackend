@@ -412,3 +412,10 @@ npm run lint
 * **Chat Receipts, Edit, Unsend & Video Signals (`chat.service.ts`, `chat.controller.ts`, `internal-chat.controller.ts`)**: Populated companion/customer avatars, added delivered/read timestamps + `mark_delivered`/`mark_read` WS events, 15m `editMessage`, `deleteMessage` (unsend, preserves flagged moderation text), S2S chat event relays, and `callType: 'audio' | 'video'` + video upgrade signals.
 * **Performance & Caching (`companion-client.service.ts`, `discovery.service.ts`, `uploads.service.ts`)**: Removed global O(N²) `presence_change` broadcast, activated 60s `campaignsCache` & `masterBundleTtlMs`, added in-flight promise dedup + bounded LRU (`200`), parallelized discovery queries, added review-sync cron overlap guard, `365d immutable` static cache headers, and fast `HEAD` uploads.
 * **Verification**: `tsc --noEmit` exit `0`; full Jest **37/37 suites (227/227 tests) PASS**. Azure deploy: `50751176518` (**success**, `b236ad6`, `/health/ready` `200` DB+Redis connected). Published APKs: [Customer v1.0.50](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.50) (run `50750774625` **success**, ARM64 `44.74 MB` / x86_64 `49.25 MB` / Universal `130.84 MB`) · [Companion v1.0.104](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.104) (run `50750786933` **success**, ARM64 `47.36 MB` / x86_64 `51.71 MB` / Universal `135.29 MB`).
+
+---
+
+## 17. December 21, 2026 (Batch 4.1) — Video Call Signaling Removed (Voice-Only)
+
+* **Audio-Only Signaling (`chat.controller.ts`, `chat.service.ts`)**: Removed `call_video_toggle`, `call_upgrade_request`, `call_upgrade_accept`, `call_upgrade_decline`, and `callType`.
+* **Deploy & APKs**: Azure deploy `50755133894` (**success**, `f1549b3`, `/health/ready` `200`). Published: [Customer v1.0.51](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.51) (run `50755154072`, ARM64 `44.73 MB` / x86_64 `49.23 MB` / Universal `130.83 MB`) · [Companion v1.0.105](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.105) (run `50755164094`, ARM64 `47.35 MB` / x86_64 `51.70 MB` / Universal `135.27 MB`).
