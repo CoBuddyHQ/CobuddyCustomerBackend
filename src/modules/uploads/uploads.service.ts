@@ -151,13 +151,20 @@ export class UploadsService {
     const etag = meta ? `W/"${sanitizedFilename}-${meta.size ?? 0}-${safeCreatedAtMs}"` : undefined;
     if (etag) {
       res.setHeader('ETag', etag);
-      const ifNoneMatch = (res.req as any)?.headers?.['if-none-match'];
-      if (ifNoneMatch && ifNoneMatch === etag) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      const ifNoneMatchRaw = String((res.req as any)?.headers?.['if-none-match'] || '').trim();
+      const matched = ifNoneMatchRaw
+        .split(',')
+        .map((part) => part.trim())
+        .some((part) => part === etag || part === etag.replace(/^W\//, '') || `W/${part}` === etag);
+      if (matched) {
         res.status(304).end();
         return;
       }
     }
 
+    const reqMethod = String((res.req as any)?.method || 'GET').toUpperCase();
     const hasDiskFile = await fsPromises
       .access(filePath)
       .then(() => true)
@@ -166,7 +173,21 @@ export class UploadsService {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (reqMethod === 'HEAD') {
+        if (meta?.size) res.setHeader('Content-Length', String(meta.size));
+        res.status(200).end();
+        return;
+      }
       createReadStream(filePath).pipe(res);
+      return;
+    }
+
+    if (reqMethod === 'HEAD' && meta) {
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (meta.size) res.setHeader('Content-Length', String(meta.size));
+      res.status(200).end();
       return;
     }
 

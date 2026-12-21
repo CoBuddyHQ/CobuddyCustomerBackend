@@ -1,15 +1,16 @@
-import {
-  Injectable,
+import { Injectable,
   BadRequestException,
   ForbiddenException,
   UnauthorizedException,
   ServiceUnavailableException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
 import { createScopedAppealToken } from '../../common/utils/appeal-token.util';
 import { SendOtpDto, VerifyOtpDto } from './dto/auth.dto';
 import {
@@ -29,6 +30,7 @@ export class AuthService {
   constructor(
     private prisma: PrismaService,
     private jwtService: JwtService,
+    @Optional() private redisService?: RedisService,
   ) {}
 
   // ── SEND OTP ──────────────────────────────────────────────────────────────
@@ -199,16 +201,20 @@ export class AuthService {
       });
     }
 
-    // Generate tokens
-    const tokens = await this.generateTokens(customer.id, customer.phone);
+    // Generate tokens bound to a unique session ID (sid) and current tokenVersion (tv)
+    const sid = crypto.randomUUID();
+    const tokenVersion = Number((customer as any).tokenVersion ?? 0);
+    const tokens = await this.generateTokens(customer.id, customer.phone, sid, tokenVersion);
 
     // Store refresh token
     await this.prisma.customerRefreshToken.create({
       data: {
         customerId: customer.id,
+        sid,
         token: tokens.refreshToken,
         deviceInfo: deviceInfo ?? null,
         ipAddress: ipAddress ?? null,
+        lastActiveAt: new Date(),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // 30 days
       },
     });
@@ -233,7 +239,7 @@ export class AuthService {
       include: { customer: true },
     });
 
-    if (!tokenRecord || tokenRecord.expiresAt < new Date()) {
+    if (!tokenRecord || tokenRecord.revokedAt || tokenRecord.expiresAt < new Date()) {
       throw new UnauthorizedException('Invalid or expired refresh token');
     }
 
@@ -241,19 +247,27 @@ export class AuthService {
       throw new UnauthorizedException('Account is not active');
     }
 
-    // Rotate refresh token
+    // Rotate refresh token atomically while preserving sid & device metadata
     const consumed = await this.prisma.customerRefreshToken.deleteMany({ where: { token: refreshToken } });
     if (consumed.count !== 1) throw new UnauthorizedException('Refresh token already used');
 
+    const sid = tokenRecord.sid || crypto.randomUUID();
+    const tokenVersion = Number((tokenRecord.customer as any).tokenVersion ?? 0);
     const tokens = await this.generateTokens(
       tokenRecord.customer.id,
       tokenRecord.customer.phone,
+      sid,
+      tokenVersion,
     );
 
     await this.prisma.customerRefreshToken.create({
       data: {
         customerId: tokenRecord.customer.id,
+        sid,
         token: tokens.refreshToken,
+        deviceInfo: tokenRecord.deviceInfo ?? null,
+        ipAddress: tokenRecord.ipAddress ?? null,
+        lastActiveAt: new Date(),
         expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
       },
     });
@@ -262,10 +276,31 @@ export class AuthService {
   }
 
   // ── LOGOUT ────────────────────────────────────────────────────────────────
-  async logout(customerId: string, refreshToken?: string) {
+  async logout(customerId: string, refreshToken?: string, currentSid?: string | null) {
+    let targetSid = currentSid || undefined;
     if (refreshToken) {
+      const existing = await this.prisma.customerRefreshToken
+        .findFirst({
+          where: { customerId, token: refreshToken },
+          select: { sid: true },
+        })
+        .catch(() => null);
+      if (existing?.sid) targetSid = existing.sid;
       await this.prisma.customerRefreshToken.deleteMany({
         where: { customerId, token: refreshToken },
+      });
+    } else if (currentSid) {
+      await this.prisma.customerRefreshToken.deleteMany({
+        where: { customerId, sid: currentSid },
+      });
+    }
+
+    if (targetSid) {
+      await this.redisService?.revokeSid(targetSid, 1800).catch(() => {});
+      this.redisService?.emitSessionRevoked({
+        userId: customerId,
+        sid: targetSid,
+        reason: 'logout',
       });
     }
     return { message: 'Logged out successfully' };
@@ -273,7 +308,28 @@ export class AuthService {
 
   // ── LOGOUT ALL ────────────────────────────────────────────────────────────
   async logoutAll(customerId: string) {
+    const existing = await this.prisma.customerRefreshToken
+      .findMany({ where: { customerId }, select: { sid: true } })
+      .catch(() => []);
     await this.prisma.customerRefreshToken.deleteMany({ where: { customerId } });
+    const updated = await this.prisma.customer
+      .update({
+        where: { id: customerId },
+        data: { tokenVersion: { increment: 1 } },
+        select: { tokenVersion: true },
+      })
+      .catch(() => null);
+    if (updated?.tokenVersion !== undefined) {
+      await this.redisService?.setUserTokenVersion(customerId, updated.tokenVersion).catch(() => {});
+    }
+    for (const row of existing) {
+      if (row.sid) await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+    }
+    this.redisService?.emitSessionRevoked({
+      userId: customerId,
+      all: true,
+      reason: 'logout_all',
+    });
     return { message: 'Logged out from all devices' };
   }
 
@@ -288,9 +344,15 @@ export class AuthService {
   }
 
   // ── HELPERS ───────────────────────────────────────────────────────────────
-  private async generateTokens(customerId: string, phone: string) {
+  private async generateTokens(
+    customerId: string,
+    phone: string,
+    sid?: string,
+    tokenVersion = 0,
+  ) {
     const jti = crypto.randomUUID();
-    const payload = { sub: customerId, phone, jti };
+    const resolvedSid = sid || crypto.randomUUID();
+    const payload = { sub: customerId, phone, jti, sid: resolvedSid, tv: tokenVersion };
 
     const [accessToken, refreshToken] = await Promise.all([
       this.jwtService.signAsync(payload, {

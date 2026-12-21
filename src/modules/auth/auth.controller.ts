@@ -60,7 +60,7 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Logout from current device' })
   logout(@CurrentCustomer() customer: any, @Body() body?: LogoutDto) {
-    return this.authService.logout(customer.id, body?.refreshToken);
+    return this.authService.logout(customer.id, body?.refreshToken, customer.currentSid);
   }
 
   @Post('logout-all')

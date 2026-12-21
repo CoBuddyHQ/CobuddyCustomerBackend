@@ -38,6 +38,7 @@ model Customer {
   fcmToken                      String?
   referralCode                  String?                   @unique @default(uuid())
   referredBy                    String?
+  tokenVersion                  Int                       @default(0)
   createdAt                     DateTime                  @default(now())
   updatedAt                     DateTime                  @updatedAt
   blockedUsers                  CustomerBlock[]           @relation("Blocker")
@@ -65,15 +66,19 @@ model Customer {
 }
 
 model CustomerRefreshToken {
-  id         String   @id @default(uuid())
-  customerId String
-  token      String   @unique
-  deviceInfo String?
-  ipAddress  String?
-  expiresAt  DateTime
-  createdAt  DateTime @default(now())
-  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  id           String    @id @default(uuid())
+  customerId   String
+  sid          String?   @unique
+  token        String    @unique
+  deviceInfo   String?
+  ipAddress    String?
+  revokedAt    DateTime?
+  lastActiveAt DateTime?
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
+  customer     Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
+  @@index([customerId])
   @@map("customer_refresh_tokens")
 }
 
@@ -211,6 +216,8 @@ model CustomerBooking {
   @@index([customerId])
   @@index([companionId])
   @@index([status])
+  @@index([companionId, status, date])
+  @@index([customerId, status, createdAt])
   @@map("customer_bookings")
 }
 
@@ -235,6 +242,8 @@ model CustomerSession {
   @@unique([bookingId, customerId])
   @@index([customerId])
   @@index([companionId])
+  @@index([customerId, status])
+  @@index([companionId, status])
   @@map("customer_sessions")
 }
 
@@ -267,6 +276,7 @@ model CustomerTransaction {
   customer      Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@index([customerId])
+  @@index([customerId, createdAt])
   @@map("customer_transactions")
 }
 
@@ -324,9 +334,11 @@ model CustomerConversation {
   unreadCount          Int               @default(0)
   customerUnreadCount  Int               @default(0)
   companionUnreadCount Int               @default(0)
-  customerLastReadAt   DateTime?
-  companionLastReadAt  DateTime?
-  createdAt            DateTime          @default(now())
+  customerLastReadAt       DateTime?
+  companionLastReadAt      DateTime?
+  customerLastDeliveredAt  DateTime?
+  companionLastDeliveredAt DateTime?
+  createdAt                DateTime          @default(now())
   updatedAt            DateTime          @default(now()) @updatedAt
   customer             Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade)
   messages             CustomerMessage[]
@@ -348,6 +360,12 @@ model CustomerMessage {
   attachmentUrl   String?
   attachmentType  String?
   isRead          Boolean              @default(false)
+  deliveredAt     DateTime?
+  readAt          DateTime?
+  editedAt        DateTime?
+  isDeleted       Boolean              @default(false)
+  deletedAt       DateTime?
+  deletedBy       String?
   isFlagged       Boolean              @default(false)
   flagReason      String?
   flaggedAt       DateTime?
@@ -376,6 +394,7 @@ model CustomerNotification {
   customer    Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@index([customerId])
+  @@index([customerId, isRead, createdAt])
   @@map("customer_notifications")
 }
 
@@ -434,6 +453,7 @@ model CustomerSupportTicket {
   messages   CustomerSupportMessage[]
   customer   Customer                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
+  @@index([customerId])
   @@map("customer_support_tickets")
 }
 
@@ -446,6 +466,7 @@ model CustomerSupportMessage {
   createdAt  DateTime              @default(now())
   ticket     CustomerSupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
 
+  @@index([ticketId, createdAt])
   @@map("customer_support_messages")
 }
 
@@ -470,6 +491,9 @@ model CustomerReview {
   customer      Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@unique([customerId, bookingId])
+  @@index([companionId, isPublic, createdAt])
+  @@index([customerId])
+  @@index([companionSyncedAt, adminSyncedAt])
   @@map("customer_reviews")
 }
 

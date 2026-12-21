@@ -78,8 +78,12 @@ export class ReviewsService {
     return review;
   }
 
+  private isRetryingReviewSyncs = false;
+
   @Cron(CronExpression.EVERY_MINUTE)
   async retryPendingReviewSyncs(): Promise<void> {
+    if (this.isRetryingReviewSyncs) return;
+    this.isRetryingReviewSyncs = true;
     const retryBefore = new Date(Date.now() - 60_000);
     try {
       const pending = await this.prisma.customerReview.findMany({
@@ -122,6 +126,8 @@ export class ReviewsService {
       this.logger.warn(
         `Could not process pending downstream review syncs (type=${errorType}, prismaCode=${prismaCode}).`,
       );
+    } finally {
+      this.isRetryingReviewSyncs = false;
     }
   }
 

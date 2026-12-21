@@ -25,12 +25,9 @@ describe('ChatGateway Redis presence & conversation rooms', () => {
       };
 
       await gateway.handleConnection(client);
-      expect(client.data.user).toEqual({ id: 'cust-1', role: 'customer', name: 'Asha' });
+      expect(client.data.user).toEqual({ id: 'cust-1', role: 'customer', sid: null, name: 'Asha' });
       expect(redisService.setWithTtl).toHaveBeenCalledWith('presence:cust-1', '1', 3600);
-      expect(serverEmit).toHaveBeenCalledWith('presence_change', {
-        userId: 'cust-1',
-        isOnline: true,
-      });
+      expect(serverEmit).not.toHaveBeenCalledWith('presence_change', expect.anything());
 
       const leaveRes = gateway.handleLeaveConversation({ conversationId: 'conv-1' }, client);
       expect(client.leave).toHaveBeenCalledWith('conversation_conv-1');
@@ -42,10 +39,7 @@ describe('ChatGateway Redis presence & conversation rooms', () => {
 
       gateway.handleDisconnect(client);
       expect(redisService.del).toHaveBeenCalledWith('presence:cust-1');
-      expect(serverEmit).toHaveBeenCalledWith('presence_change', {
-        userId: 'cust-1',
-        isOnline: false,
-      });
+      expect(serverEmit).not.toHaveBeenCalledWith('presence_change', expect.anything());
     } finally {
       if (prevSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevSecret;

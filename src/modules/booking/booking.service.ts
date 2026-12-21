@@ -2145,14 +2145,31 @@ export class BookingService {
     const newStatus = payload.isBanned ? 'suspended' : 'active';
     await this.prisma.customer.update({
       where: { id: targetId },
-      data: { accountStatus: newStatus },
+      data: payload.isBanned
+        ? { accountStatus: newStatus, tokenVersion: { increment: 1 } }
+        : { accountStatus: newStatus },
     });
 
     if (payload.isBanned) {
-      // Invalidate refresh tokens
+      // Invalidate refresh tokens and force-disconnect active sockets
+      const existingTokens = await this.prisma.customerRefreshToken
+        .findMany({ where: { customerId: targetId }, select: { sid: true } })
+        .catch(() => []);
       await this.prisma.customerRefreshToken.deleteMany({
         where: { customerId: targetId },
       }).catch(() => {});
+      if (this.chatService) {
+        (this.chatService as any).chatGateway?.forceDisconnectRevokedSession?.({
+          userId: targetId,
+          all: true,
+          reason: 'account_suspended',
+        });
+      }
+      for (const row of existingTokens) {
+        if (row.sid && (this.chatService as any)?.chatGateway?.redisService) {
+          await (this.chatService as any).chatGateway.redisService.revokeSid(row.sid, 1800).catch(() => {});
+        }
+      }
 
       // Add notification
       await this.prisma.customerNotification.create({

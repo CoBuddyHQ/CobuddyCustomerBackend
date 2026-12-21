@@ -13,6 +13,23 @@ export class CompanionClientService {
   private readonly companionsCache = new Map<string, { data: any; expiresAt: number }>();
   private readonly companionDetailCache = new Map<string, { data: any; expiresAt: number }>();
   private readonly campaignsCache = new Map<string, { data: any; expiresAt: number }>();
+  private readonly inFlightCompanions = new Map<string, Promise<any>>();
+  private readonly inFlightCompanionDetail = new Map<string, Promise<any>>();
+  private readonly inFlightCampaigns = new Map<string, Promise<any>>();
+  private inFlightMasterBundle: Promise<any> | null = null;
+  private readonly maxCacheEntries = 200;
+
+  private pruneMap(map: Map<string, { data: any; expiresAt: number }>) {
+    if (map.size < this.maxCacheEntries) return;
+    const now = Date.now();
+    for (const [key, entry] of map) {
+      if (entry.expiresAt <= now) map.delete(key);
+    }
+    if (map.size >= this.maxCacheEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey !== undefined) map.delete(oldestKey);
+    }
+  }
 
   public clearDiscoveryCache(): void {
     this.companionsCache.clear();
@@ -39,8 +56,8 @@ export class CompanionClientService {
     if (/^http:\/\/[^/]+\.azurewebsites\.net/i.test(trimmed)) {
       return trimmed.replace(/^http:\/\//i, 'https://');
     }
-    if (/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?(\/|$)/i.test(trimmed)) {
-      return trimmed.replace(/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2)(:\d+)?/i, companionOrigin);
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?(\/|$)/i.test(trimmed)) {
+      return trimmed.replace(/^https?:\/\/(localhost|127\.0\.0\.1|10\.0\.2\.2|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?/i, companionOrigin);
     }
     return trimmed;
   }
@@ -131,8 +148,8 @@ export class CompanionClientService {
       this.companionDetailCache.delete(companionId);
     } else {
       this.companionDetailCache.clear();
+      this.companionsCache.clear();
     }
-    this.companionsCache.clear();
   }
 
   // ── GET /api/v1/internal/companions ─────────────────────────────────────────
@@ -142,6 +159,8 @@ export class CompanionClientService {
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data;
     }
+    const existing = this.inFlightCompanions.get(cacheKey);
+    if (existing) return existing;
 
     const correlationId = crypto.randomUUID();
     const primaryUrl = new URL(
@@ -155,31 +174,39 @@ export class CompanionClientService {
       });
     }
 
-    try {
-      let res = await fetch(primaryUrl.toString(), {
-        headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(12000),
-      });
+    const request = (async () => {
+      try {
+        const res = await fetch(primaryUrl.toString(), {
+          headers: this.getHeaders(correlationId),
+          signal: AbortSignal.timeout(12000),
+        });
 
-      if (!res.ok) {
-        throw new ServiceUnavailableException(
-          `Companion service responded with status ${res.status}.`,
+        if (!res.ok) {
+          throw new ServiceUnavailableException(
+            `Companion service responded with status ${res.status}.`,
+          );
+        }
+
+        const json = await res.json();
+        const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
+        this.pruneMap(this.companionsCache);
+        this.companionsCache.set(cacheKey, { data: result, expiresAt: Date.now() + 45_000 });
+        return result;
+      } catch (err: any) {
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Connection/timeout error fetching companions: ${err.message}`,
         );
+        if (err instanceof ServiceUnavailableException) throw err;
+        throw new ServiceUnavailableException(
+          'Companion discovery is unavailable.',
+        );
+      } finally {
+        this.inFlightCompanions.delete(cacheKey);
       }
+    })();
 
-      const json = await res.json();
-      const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
-      this.companionsCache.set(cacheKey, { data: result, expiresAt: Date.now() + 45_000 });
-      return result;
-    } catch (err: any) {
-      this.logger.warn(
-        `[CompanionClient] [${correlationId}] Connection/timeout error fetching companions: ${err.message}`,
-      );
-      if (err instanceof ServiceUnavailableException) throw err;
-      throw new ServiceUnavailableException(
-        'Companion discovery is unavailable.',
-      );
-    }
+    this.inFlightCompanions.set(cacheKey, request);
+    return request;
   }
 
   // ── GET /api/v1/internal/companions/:id ─────────────────────────────────────
@@ -188,43 +215,53 @@ export class CompanionClientService {
     if (cached && cached.expiresAt > Date.now()) {
       return cached.data;
     }
+    const existing = this.inFlightCompanionDetail.get(companionId);
+    if (existing) return existing;
 
     const correlationId = crypto.randomUUID();
     const primaryUrl = `${this.companionApiUrl}/api/v1/internal/companions/${encodeURIComponent(companionId)}`;
 
-    try {
-      const res = await fetch(primaryUrl, {
-        headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(12000),
-      });
+    const request = (async () => {
+      try {
+        const res = await fetch(primaryUrl, {
+          headers: this.getHeaders(correlationId),
+          signal: AbortSignal.timeout(12000),
+        });
 
-      if (res.status === 404) {
-        throw new NotFoundException(`Companion ${companionId} not found`);
-      }
-      if (!res.ok) {
-        throw new Error(
-          `Companion service responded with status ${res.status}`,
+        if (res.status === 404) {
+          throw new NotFoundException(`Companion ${companionId} not found`);
+        }
+        if (!res.ok) {
+          throw new Error(
+            `Companion service responded with status ${res.status}`,
+          );
+        }
+
+        const json = await res.json();
+        const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
+        this.pruneMap(this.companionDetailCache);
+        this.companionDetailCache.set(companionId, { data: result, expiresAt: Date.now() + 60_000 });
+        return result;
+      } catch (err: any) {
+        if (
+          err instanceof NotFoundException ||
+          err instanceof ServiceUnavailableException
+        ) {
+          throw err;
+        }
+        this.logger.warn(
+          `[CompanionClient] [${correlationId}] Error fetching companion ${companionId}: ${err.message}`,
         );
+        throw new ServiceUnavailableException(
+          'Companion profile service is unavailable.',
+        );
+      } finally {
+        this.inFlightCompanionDetail.delete(companionId);
       }
+    })();
 
-      const json = await res.json();
-      const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
-      this.companionDetailCache.set(companionId, { data: result, expiresAt: Date.now() + 60_000 });
-      return result;
-    } catch (err: any) {
-      if (
-        err instanceof NotFoundException ||
-        err instanceof ServiceUnavailableException
-      ) {
-        throw err;
-      }
-      this.logger.warn(
-        `[CompanionClient] [${correlationId}] Error fetching companion ${companionId}: ${err.message}`,
-      );
-      throw new ServiceUnavailableException(
-        'Companion profile service is unavailable.',
-      );
-    }
+    this.inFlightCompanionDetail.set(companionId, request);
+    return request;
   }
 
   // ── GET /api/v1/internal/companions/:id/availability ────────────────────────
@@ -271,12 +308,21 @@ export class CompanionClientService {
 
   // ── GET /api/internal/announcements/customers/active ───────────────────────
   async getCampaigns(customerCity?: string) {
+    const normalizedCity = customerCity?.trim().toLowerCase() || '';
+    const cacheKey = normalizedCity || '__all__';
+    const cached = this.campaignsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data;
+    }
+    const existing = this.inFlightCampaigns.get(cacheKey);
+    if (existing) return existing;
+
     const correlationId = crypto.randomUUID();
+    const request = (async () => {
     try {
       const url = new URL(
         `${this.adminApiUrl}/api/internal/announcements/customers/active`,
       );
-      const normalizedCity = customerCity?.trim().toLowerCase();
       if (normalizedCity && normalizedCity.length <= 200) {
         url.searchParams.set('city', customerCity!.trim());
       }
@@ -372,7 +418,10 @@ export class CompanionClientService {
             (announcement.expiresAt as string | null | undefined) ?? null,
         }));
 
-      return { success: true, campaigns };
+      const result = { success: true, campaigns };
+      this.pruneMap(this.campaignsCache);
+      this.campaignsCache.set(cacheKey, { data: result, expiresAt: Date.now() + 60_000 });
+      return result;
     } catch (err: unknown) {
       this.logger.warn(
         '[CompanionClient] Admin announcement service unavailable',
@@ -381,7 +430,13 @@ export class CompanionClientService {
       throw new ServiceUnavailableException(
         'Campaigns are temporarily unavailable.',
       );
+    } finally {
+      this.inFlightCampaigns.delete(cacheKey);
     }
+    })();
+
+    this.inFlightCampaigns.set(cacheKey, request);
+    return request;
   }
 
   private campaignText(value: unknown): string {
@@ -622,7 +677,7 @@ export class CompanionClientService {
 
   private cachedMasterBundle: any = null;
   private cachedMasterBundleExpiresAt = 0;
-  private readonly masterBundleTtlMs = 5000;
+  private readonly masterBundleTtlMs = 60_000;
 
   getCachedMasterBundle(): any {
     return this.cachedMasterBundle;
@@ -634,25 +689,34 @@ export class CompanionClientService {
     if (!refresh && this.cachedMasterBundle && this.cachedMasterBundleExpiresAt > now) {
       return this.cachedMasterBundle;
     }
+    if (!refresh && this.inFlightMasterBundle) {
+      return this.inFlightMasterBundle;
+    }
 
     const correlationId = crypto.randomUUID();
     const endpoint = `${this.adminApiUrl}/api/internal/master-data/bundle`;
-    try {
-      const res = await fetch(endpoint, {
-        headers: this.getHeaders(correlationId),
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!res.ok) return this.cachedMasterBundle;
-      const body: any = await res.json().catch(() => null);
-      const data = body?.data || body || null;
-      if (data) {
-        this.cachedMasterBundle = data;
-        this.cachedMasterBundleExpiresAt = Date.now() + this.masterBundleTtlMs;
+    const request = (async () => {
+      try {
+        const res = await fetch(endpoint, {
+          headers: this.getHeaders(correlationId),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) return this.cachedMasterBundle;
+        const body: any = await res.json().catch(() => null);
+        const data = body?.data || body || null;
+        if (data) {
+          this.cachedMasterBundle = data;
+          this.cachedMasterBundleExpiresAt = Date.now() + this.masterBundleTtlMs;
+        }
+        return data ?? this.cachedMasterBundle;
+      } catch {
+        return this.cachedMasterBundle;
+      } finally {
+        this.inFlightMasterBundle = null;
       }
-      return data ?? this.cachedMasterBundle;
-    } catch {
-      return this.cachedMasterBundle;
-    }
+    })();
+    if (!refresh) this.inFlightMasterBundle = request;
+    return request;
   }
 
   // ── POST /api/v1/internal/sessions/:bookingId/complete (Companion Backend) ──

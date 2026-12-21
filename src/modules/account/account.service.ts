@@ -5,15 +5,21 @@ import {
   ConflictException,
   UnauthorizedException,
   ServiceUnavailableException,
+  Optional,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { QA_TEST_OTP, isReservedTestOtp, isTestPhoneAllowlisted, isTestOtpAllowed } from '../../common/utils/otp-test.util';
 
 @Injectable()
 export class AccountService {
-  constructor(private prisma: PrismaService, private companionClient: CompanionClientService) {}
+  constructor(
+    private prisma: PrismaService,
+    private companionClient: CompanionClientService,
+    @Optional() private redisService?: RedisService,
+  ) {}
 
   async getSettings(customerId: string) {
     let setting = await this.prisma.customerSetting.findUnique({
@@ -54,39 +60,78 @@ export class AccountService {
     };
   }
 
-  async getActiveSessions(customerId: string) {
+  async getActiveSessions(customerId: string, currentSid?: string | null) {
     const tokens = await this.prisma.customerRefreshToken.findMany({
-      where: { customerId },
+      where: { customerId, revokedAt: null },
       select: {
         id: true,
+        sid: true,
         deviceInfo: true,
         ipAddress: true,
         createdAt: true,
+        lastActiveAt: true,
         expiresAt: true,
       },
       orderBy: { createdAt: 'desc' },
     });
     return tokens.map((token, idx) => ({
       ...token,
-      isCurrent: idx === 0,
+      isCurrent: currentSid ? token.sid === currentSid : idx === 0,
     }));
   }
 
-  async revokeSession(customerId: string, sessionId: string) {
+  async revokeSession(customerId: string, sessionId: string, currentSid?: string | null) {
     if (sessionId === 'others') {
-      const latest = await this.prisma.customerRefreshToken.findFirst({
-        where: { customerId },
-        orderBy: { createdAt: 'desc' },
-        select: { id: true },
+      const keepSession = currentSid
+        ? await this.prisma.customerRefreshToken.findFirst({
+            where: { customerId, sid: currentSid },
+            select: { id: true, sid: true },
+          })
+        : await this.prisma.customerRefreshToken.findFirst({
+            where: { customerId },
+            orderBy: { createdAt: 'desc' },
+            select: { id: true, sid: true },
+          });
+      const toRevoke = await this.prisma.customerRefreshToken.findMany({
+        where: keepSession ? { customerId, id: { not: keepSession.id } } : { customerId },
+        select: { id: true, sid: true },
       });
       await this.prisma.customerRefreshToken.deleteMany({
-        where: latest ? { customerId, id: { not: latest.id } } : { customerId },
+        where: keepSession ? { customerId, id: { not: keepSession.id } } : { customerId },
       });
-      return { message: 'All other device sessions revoked' };
+      for (const row of toRevoke) {
+        if (row.sid) {
+          await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+          this.redisService?.emitSessionRevoked({
+            userId: customerId,
+            sid: row.sid,
+            reason: 'revoked_by_other_device',
+          });
+        }
+      }
+      return { message: 'All other device sessions revoked', revokedCount: toRevoke.length };
     }
-    await this.prisma.customerRefreshToken.deleteMany({
-      where: { id: sessionId, customerId },
+
+    const target = await this.prisma.customerRefreshToken.findFirst({
+      where: {
+        customerId,
+        OR: [{ id: sessionId }, { sid: sessionId }],
+      },
+      select: { id: true, sid: true },
     });
+    if (target) {
+      await this.prisma.customerRefreshToken.deleteMany({
+        where: { id: target.id, customerId },
+      });
+      if (target.sid) {
+        await this.redisService?.revokeSid(target.sid, 1800).catch(() => {});
+        this.redisService?.emitSessionRevoked({
+          userId: customerId,
+          sid: target.sid,
+          reason: 'revoked_by_user',
+        });
+      }
+    }
     return { message: 'Session revoked' };
   }
 
@@ -130,11 +175,24 @@ export class AccountService {
   }
 
   async deactivateAccount(customerId: string) {
-    await this.prisma.customer.update({
+    const existing = await this.prisma.customerRefreshToken
+      .findMany({ where: { customerId }, select: { sid: true } })
+      .catch(() => []);
+    const updated = await this.prisma.customer.update({
       where: { id: customerId },
-      data: { accountStatus: 'deactivated' },
+      data: { accountStatus: 'deactivated', tokenVersion: { increment: 1 } },
+      select: { tokenVersion: true },
     });
     await this.prisma.customerRefreshToken.deleteMany({ where: { customerId } });
+    await this.redisService?.setUserTokenVersion(customerId, updated.tokenVersion).catch(() => {});
+    for (const row of existing) {
+      if (row.sid) await this.redisService?.revokeSid(row.sid, 1800).catch(() => {});
+    }
+    this.redisService?.emitSessionRevoked({
+      userId: customerId,
+      all: true,
+      reason: 'account_deactivated',
+    });
     return { message: 'Account deactivated successfully' };
   }
 
@@ -145,6 +203,11 @@ export class AccountService {
     // Permanently purge customer and cascade all related records (bookings, sessions, kyc, etc.)
     await this.prisma.customer.delete({
       where: { id: customerId },
+    });
+    this.redisService?.emitSessionRevoked({
+      userId: customerId,
+      all: true,
+      reason: 'account_deleted',
     });
     return { success: true, message: 'Account and all associated personal data have been permanently deleted.' };
   }

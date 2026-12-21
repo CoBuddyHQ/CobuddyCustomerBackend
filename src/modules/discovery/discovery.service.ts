@@ -120,50 +120,54 @@ export class DiscoveryService {
   }
 
   async getCompanions(filter: CompanionFilterDto, customerId?: string) {
-    const data = await this.fetchCompanionsFromService({
-      city: filter.city,
-      category: filter.category,
-      gender: filter.gender,
-      search: filter.search,
-      page: filter.page,
-      limit: filter.limit,
-      minRating: filter.minRating,
-      maxPrice: filter.maxPrice,
-      maxDistance: filter.maxDistance,
-      lat: filter.lat,
-      lng: filter.lng,
-      isOnline: filter.isOnline,
-    });
-    if (customerId && data?.companions) {
-      const blocked = await this.prisma.customerBlock.findMany({
-        where: { blockerId: customerId },
-        select: { blockedId: true },
-      });
-      if (blocked.length > 0) {
-        const blockedIds = new Set(blocked.map((b) => b.blockedId));
-        data.companions = data.companions.filter((c: any) => !blockedIds.has(c.id));
-        if (typeof data.total === 'number') {
-          data.total = data.companions.length;
-        }
+    const [data, blocked] = await Promise.all([
+      this.fetchCompanionsFromService({
+        city: filter.city,
+        category: filter.category,
+        gender: filter.gender,
+        search: filter.search,
+        page: filter.page,
+        limit: filter.limit,
+        minRating: filter.minRating,
+        maxPrice: filter.maxPrice,
+        maxDistance: filter.maxDistance,
+        lat: filter.lat,
+        lng: filter.lng,
+        isOnline: filter.isOnline,
+      }),
+      customerId
+        ? this.prisma.customerBlock.findMany({
+            where: { blockerId: customerId },
+            select: { blockedId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    if (customerId && data?.companions && blocked.length > 0) {
+      const blockedIds = new Set(blocked.map((b) => b.blockedId));
+      data.companions = data.companions.filter((c: any) => !blockedIds.has(c.id));
+      if (typeof data.total === 'number') {
+        data.total = data.companions.length;
       }
     }
     return data;
   }
 
   async getFeaturedCompanions(customerId?: string) {
-    const data = await this.fetchCompanionsFromService({ limit: 10 });
+    const [data, blocked] = await Promise.all([
+      this.fetchCompanionsFromService({ limit: 10 }),
+      customerId
+        ? this.prisma.customerBlock.findMany({
+            where: { blockerId: customerId },
+            select: { blockedId: true },
+          })
+        : Promise.resolve([]),
+    ]);
     const allCompanions = Array.isArray(data.companions) ? data.companions : [];
     const topRated = allCompanions.filter((c: any) => (c.rating ?? 0) >= 4.8);
     let list = topRated.length > 0 ? topRated : allCompanions.slice(0, 6);
-    if (customerId && list.length > 0) {
-      const blocked = await this.prisma.customerBlock.findMany({
-        where: { blockerId: customerId },
-        select: { blockedId: true },
-      });
-      if (blocked.length > 0) {
-        const blockedIds = new Set(blocked.map((b) => b.blockedId));
-        list = list.filter((c: any) => !blockedIds.has(c.id));
-      }
+    if (customerId && list.length > 0 && blocked.length > 0) {
+      const blockedIds = new Set(blocked.map((b) => b.blockedId));
+      list = list.filter((c: any) => !blockedIds.has(c.id));
     }
     return list;
   }
@@ -173,31 +177,38 @@ export class DiscoveryService {
     customerId?: string,
     bypassCache = false,
   ) {
-    if (customerId) {
-      const isBlocked = await this.prisma.customerBlock.findFirst({
-        where: { blockerId: customerId, blockedId: companionId },
-      });
-      if (isBlocked) {
-        throw new NotFoundException('Companion profile is unavailable.');
-      }
-    }
     if (bypassCache) {
       this.companionClient?.invalidateCompanionDetailCache?.(companionId);
     }
-    const profile = await this.fetchCompanionDetailFromService(companionId);
+    const [isBlocked, profile, localReviewsRaw, bundle] = await Promise.all([
+      customerId
+        ? this.prisma.customerBlock.findFirst({
+            where: { blockerId: customerId, blockedId: companionId },
+          })
+        : Promise.resolve(null),
+      this.fetchCompanionDetailFromService(companionId),
+      this.prisma.customerReview
+        .findMany({
+          where: { companionId, isPublic: true },
+          include: {
+            customer: { select: { name: true } },
+            booking: { select: { activityName: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 50,
+        })
+        .catch(() => [] as any[]),
+      this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null) ?? Promise.resolve(null),
+    ]);
+    const localReviews: any[] = Array.isArray(localReviewsRaw) ? localReviewsRaw : [];
+    if (isBlocked) {
+      throw new NotFoundException('Companion profile is unavailable.');
+    }
 
     try {
-      const localReviews = await this.prisma.customerReview.findMany({
-        where: { companionId, isPublic: true },
-        include: { customer: { select: { name: true } }, booking: true },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (localReviews.length > 0) {
-        const totalRating = localReviews.reduce((sum, r) => sum + r.rating, 0);
+      if (Array.isArray(localReviews) && localReviews.length > 0) {
+        const totalRating = localReviews.reduce((sum: number, r: any) => sum + Number(r.rating || 0), 0);
         const avg = Number((totalRating / localReviews.length).toFixed(1));
-
-        const bundle = await this.companionClient.getMasterDataBundle().catch(() => null);
         const masterReviewTags = Array.isArray(bundle?.reviewTags) ? bundle.reviewTags : [];
         const existingItems = (profile.reviews?.items || []).map((item: any) => ({
           ...item,

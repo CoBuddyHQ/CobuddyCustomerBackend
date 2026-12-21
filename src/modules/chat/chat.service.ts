@@ -28,6 +28,25 @@ export interface SendMessagePayload {
   clientMessageId?: string;
 }
 
+function formatClientMessage(msg: any) {
+  if (!msg) return msg;
+  if (msg.isDeleted) {
+    return {
+      ...msg,
+      text: 'This message was unsent',
+      attachmentUrl: null,
+      attachmentType: null,
+      isDeleted: true,
+      status: 'deleted',
+    };
+  }
+  const status = msg.readAt || msg.isRead ? 'read' : msg.deliveredAt ? 'delivered' : 'sent';
+  return {
+    ...msg,
+    status,
+  };
+}
+
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
@@ -66,6 +85,10 @@ export class ChatService {
       lastMessage: conv.lastMessage || 'Tap to chat',
       lastMessageAt: conv.lastMessageAt || conv.createdAt,
       unreadCount: isCompanion ? conv.companionUnreadCount : conv.customerUnreadCount,
+      customerLastReadAt: conv.customerLastReadAt || null,
+      companionLastReadAt: conv.companionLastReadAt || null,
+      customerLastDeliveredAt: conv.customerLastDeliveredAt || null,
+      companionLastDeliveredAt: conv.companionLastDeliveredAt || null,
       isOnline,
       createdAt: conv.createdAt,
     };
@@ -93,17 +116,22 @@ export class ChatService {
 
     const companionId = booking.companionId;
     let companionName = booking.companionName;
+    let companionAvatar: string | null = null;
 
-    if (!companionName && companionId && this.companionClient) {
+    if (companionId && this.companionClient) {
       try {
         const comp = await this.companionClient.getCompanionById(companionId);
-        companionName = comp?.displayName || comp?.name || 'Companion';
+        if (!companionName) companionName = comp?.displayName || comp?.name || 'Companion';
+        companionAvatar = comp?.photoUrl || comp?.avatar || null;
       } catch {
-        companionName = 'Companion';
+        if (!companionName) companionName = 'Companion';
       }
+    } else if (!companionName) {
+      companionName = 'Companion';
     }
 
     const customerName = booking.customer?.name || 'Customer';
+    const customerAvatar = booking.customer?.photoUrl || null;
     const activityName = booking.activityName || (booking as any).activityType || 'Meetup Experience';
 
     let convStatus = 'active';
@@ -126,7 +154,9 @@ export class ChatService {
           isConcierge: false,
           status: convStatus,
           companionName: companionName || 'Companion',
+          companionAvatar,
           customerName,
+          customerAvatar,
           activityName,
         },
       });
@@ -137,7 +167,9 @@ export class ChatService {
         data: {
           status: convStatus,
           companionName: companionName || conv.companionName,
+          companionAvatar: companionAvatar || conv.companionAvatar,
           customerName: customerName || conv.customerName,
+          customerAvatar: customerAvatar || conv.customerAvatar,
           activityName: activityName || conv.activityName,
         },
       });
@@ -340,29 +372,73 @@ export class ChatService {
       this.prisma.customerMessage.count({ where: { conversationId: resolvedConvId } }),
     ]);
 
-    // Update read cursor
+    // Mark unread / undelivered messages as read when fetching inside active chat (only if needed)
+    const now = new Date();
     if (participant.role === 'customer') {
-      await this.prisma.customerConversation.update({
-        where: { id: resolvedConvId },
-        data: {
-          customerUnreadCount: 0,
-          unreadCount: 0,
-          customerLastReadAt: new Date(),
-        },
-      });
+      const hadUnread = (conv.customerUnreadCount ?? 0) > 0 || (conv.unreadCount ?? 0) > 0;
+      if (hadUnread) {
+        await Promise.all([
+          this.prisma.customerConversation.update({
+            where: { id: resolvedConvId },
+            data: {
+              customerUnreadCount: 0,
+              unreadCount: 0,
+              customerLastReadAt: now,
+              customerLastDeliveredAt: now,
+            },
+          }),
+          this.prisma.customerMessage
+            .updateMany({
+              where: {
+                conversationId: resolvedConvId,
+                senderType: { not: 'customer' },
+                readAt: null,
+              },
+              data: { isRead: true, readAt: now, deliveredAt: now },
+            })
+            .catch(() => {}),
+        ]);
+        this.chatGateway.broadcastReadReceipt(resolvedConvId, participant.id, 'customer', now.toISOString());
+        if (conv.companionId) {
+          this.relayChatEventToCompanionBackend(conv, 'messages_read', {
+            conversationId: resolvedConvId,
+            bookingId: conv.bookingId,
+            userId: participant.id,
+            role: 'customer',
+            readAt: now.toISOString(),
+          }).catch(() => {});
+        }
+      }
     } else if (participant.role === 'companion') {
-      await this.prisma.customerConversation.update({
-        where: { id: resolvedConvId },
-        data: {
-          companionUnreadCount: 0,
-          companionLastReadAt: new Date(),
-        },
-      });
+      const hadUnread = (conv.companionUnreadCount ?? 0) > 0;
+      if (hadUnread) {
+        await Promise.all([
+          this.prisma.customerConversation.update({
+            where: { id: resolvedConvId },
+            data: {
+              companionUnreadCount: 0,
+              companionLastReadAt: now,
+              companionLastDeliveredAt: now,
+            },
+          }),
+          this.prisma.customerMessage
+            .updateMany({
+              where: {
+                conversationId: resolvedConvId,
+                senderType: { not: 'companion' },
+                readAt: null,
+              },
+              data: { isRead: true, readAt: now, deliveredAt: now },
+            })
+            .catch(() => {}),
+        ]);
+        this.chatGateway.broadcastReadReceipt(resolvedConvId, participant.id, 'companion', now.toISOString());
+      }
     }
 
     return {
       conversation: this.formatConversation(conv, participant.role),
-      data: messages,
+      data: messages.map((m) => formatClientMessage(m)),
       total,
       page,
       limit,
@@ -531,8 +607,11 @@ export class ChatService {
         }),
       ]);
 
-      // 1. Broadcast to Customer Chat Room
-      this.chatGateway.broadcastNewMessage(resolvedConvId, message);
+      const formattedMessage = formatClientMessage(message);
+
+      // 1. Broadcast to conversation room AND recipient user room (enables background delivery acks)
+      const recipientUserId = sender.role === 'customer' ? conv.companionId : conv.customerId;
+      this.chatGateway.broadcastNewMessage(resolvedConvId, formattedMessage, recipientUserId);
 
       // 2. Relay or sync depending on conversation type
       if (conv.isConcierge) {
@@ -540,7 +619,7 @@ export class ChatService {
           this.logger.warn(`Failed to sync concierge message to Admin: ${err.message}`);
         });
       } else if (sender.role !== 'companion' && conv.companionId) {
-        this.relayToCompanionBackend(conv, message).catch((err) => {
+        this.relayToCompanionBackend(conv, formattedMessage).catch((err) => {
           this.logger.warn(`Failed to relay message to Companion backend: ${err.message}`);
         });
       }
@@ -548,7 +627,7 @@ export class ChatService {
       // 3. Dispatch offline in-app notification if recipient is offline
       this.dispatchOfflineNotification(conv, sender, previewLabel).catch(() => {});
 
-      return message;
+      return formattedMessage;
     };
 
     const promise = executePersist();
@@ -564,29 +643,252 @@ export class ChatService {
     }
   }
 
-  // ── 7. Mark Conversation Read ──────────────────────────────────────────────
+  // ── 7. Mark Conversation Delivered / Read / Edit / Unsend ─────────────────
+  async markAsDelivered(participant: ParticipantIdentity, conversationId: string, messageIds?: string[]) {
+    const conv = await this.prisma.customerConversation.findFirst({
+      where: { OR: [{ id: conversationId }, { bookingId: conversationId }] },
+    });
+    if (!conv) throw new NotFoundException('Conversation not found');
+    if (participant.role === 'customer' && conv.customerId !== participant.id) throw new ForbiddenException();
+    if (participant.role === 'companion' && conv.companionId !== participant.id) throw new ForbiddenException();
+
+    const now = new Date();
+    const senderNot = participant.role === 'customer' ? 'customer' : 'companion';
+    await Promise.all([
+      this.prisma.customerConversation.update({
+        where: { id: conv.id },
+        data:
+          participant.role === 'customer'
+            ? { customerLastDeliveredAt: now }
+            : { companionLastDeliveredAt: now },
+      }),
+      this.prisma.customerMessage
+        .updateMany({
+          where: {
+            conversationId: conv.id,
+            senderType: { not: senderNot },
+            deliveredAt: null,
+            ...(Array.isArray(messageIds) && messageIds.length > 0 ? { id: { in: messageIds } } : {}),
+          },
+          data: { deliveredAt: now },
+        })
+        .catch(() => {}),
+    ]);
+
+    const deliveredAt = now.toISOString();
+    const payload = {
+      conversationId: conv.id,
+      bookingId: conv.bookingId,
+      userId: participant.id,
+      role: participant.role,
+      deliveredAt,
+      messageIds: messageIds || null,
+    };
+    this.chatGateway.broadcastDeliveryReceipt(conv.id, payload, conv.customerId);
+    if (participant.role === 'customer' && conv.companionId) {
+      this.relayChatEventToCompanionBackend(conv, 'message_delivered', payload).catch(() => {});
+    }
+    return { success: true, conversationId: conv.id, deliveredAt };
+  }
+
   async markAsRead(participant: ParticipantIdentity, conversationId: string) {
-    const conv = await this.prisma.customerConversation.findUnique({
-      where: { id: conversationId },
+    const conv = await this.prisma.customerConversation.findFirst({
+      where: { OR: [{ id: conversationId }, { bookingId: conversationId }] },
     });
     if (!conv) throw new NotFoundException('Conversation not found');
 
+    const now = new Date();
     if (participant.role === 'customer') {
       if (conv.customerId !== participant.id) throw new ForbiddenException();
-      await this.prisma.customerConversation.update({
-        where: { id: conversationId },
-        data: { customerUnreadCount: 0, unreadCount: 0, customerLastReadAt: new Date() },
-      });
+      await Promise.all([
+        this.prisma.customerConversation.update({
+          where: { id: conv.id },
+          data: {
+            customerUnreadCount: 0,
+            unreadCount: 0,
+            customerLastReadAt: now,
+            customerLastDeliveredAt: now,
+          },
+        }),
+        this.prisma.customerMessage
+          .updateMany({
+            where: {
+              conversationId: conv.id,
+              senderType: { not: 'customer' },
+              readAt: null,
+            },
+            data: { isRead: true, readAt: now, deliveredAt: now },
+          })
+          .catch(() => {}),
+      ]);
     } else if (participant.role === 'companion') {
       if (conv.companionId !== participant.id) throw new ForbiddenException();
-      await this.prisma.customerConversation.update({
-        where: { id: conversationId },
-        data: { companionUnreadCount: 0, companionLastReadAt: new Date() },
-      });
+      await Promise.all([
+        this.prisma.customerConversation.update({
+          where: { id: conv.id },
+          data: {
+            companionUnreadCount: 0,
+            companionLastReadAt: now,
+            companionLastDeliveredAt: now,
+          },
+        }),
+        this.prisma.customerMessage
+          .updateMany({
+            where: {
+              conversationId: conv.id,
+              senderType: { not: 'companion' },
+              readAt: null,
+            },
+            data: { isRead: true, readAt: now, deliveredAt: now },
+          })
+          .catch(() => {}),
+      ]);
     }
 
-    this.chatGateway.broadcastReadReceipt(conversationId, participant.id, participant.role);
-    return { success: true, conversationId };
+    const readAt = now.toISOString();
+    this.chatGateway.broadcastReadReceipt(conv.id, participant.id, participant.role, readAt);
+    if (participant.role === 'customer' && conv.companionId) {
+      this.relayChatEventToCompanionBackend(conv, 'messages_read', {
+        conversationId: conv.id,
+        bookingId: conv.bookingId,
+        userId: participant.id,
+        role: participant.role,
+        readAt,
+      }).catch(() => {});
+    }
+    return { success: true, conversationId: conv.id, readAt };
+  }
+
+  async editMessage(
+    sender: ParticipantIdentity,
+    conversationId: string,
+    messageId: string,
+    text: string,
+  ) {
+    const cleanText = String(text || '').trim();
+    if (!cleanText) {
+      throw new BadRequestException('Message text cannot be empty.');
+    }
+    const conv = await this.prisma.customerConversation.findFirst({
+      where: { OR: [{ id: conversationId }, { bookingId: conversationId }] },
+    });
+    if (!conv) throw new NotFoundException('Conversation not found');
+    if (sender.role === 'customer' && conv.customerId !== sender.id) throw new ForbiddenException();
+    if (sender.role === 'companion' && conv.companionId !== sender.id) throw new ForbiddenException();
+    if (conv.status === 'read_only' || conv.status === 'closed') {
+      throw new BadRequestException('Cannot edit messages in a closed conversation.');
+    }
+
+    const message = await this.prisma.customerMessage.findFirst({
+      where: {
+        conversationId: conv.id,
+        OR: [{ id: messageId }, { clientMessageId: messageId }],
+      },
+    });
+    if (!message) throw new NotFoundException('Message not found');
+    if (message.senderId !== sender.id || message.senderType !== sender.role) {
+      throw new ForbiddenException('You can only edit your own messages.');
+    }
+    if (message.isDeleted) {
+      throw new BadRequestException('Cannot edit an unsent message.');
+    }
+    if (Date.now() - new Date(message.createdAt).getTime() > 15 * 60 * 1000) {
+      throw new BadRequestException('Messages can only be edited within 15 minutes of sending.');
+    }
+
+    const updated = await this.prisma.customerMessage.update({
+      where: { id: message.id },
+      data: { text: cleanText, editedAt: new Date() },
+    });
+
+    await this.recomputeLastMessage(conv.id);
+    const formatted = formatClientMessage(updated);
+    this.chatGateway.broadcastMessageEdited(conv.id, formatted);
+    if (conv.companionId) {
+      this.relayChatEventToCompanionBackend(conv, 'message_edited', {
+        conversationId: conv.id,
+        bookingId: conv.bookingId,
+        message: formatted,
+      }).catch(() => {});
+    }
+    return formatted;
+  }
+
+  async deleteMessage(
+    sender: ParticipantIdentity,
+    conversationId: string,
+    messageId: string,
+  ) {
+    const conv = await this.prisma.customerConversation.findFirst({
+      where: { OR: [{ id: conversationId }, { bookingId: conversationId }] },
+    });
+    if (!conv) throw new NotFoundException('Conversation not found');
+    if (sender.role === 'customer' && conv.customerId !== sender.id) throw new ForbiddenException();
+    if (sender.role === 'companion' && conv.companionId !== sender.id) throw new ForbiddenException();
+    if (conv.status === 'closed' || conv.status === 'read_only') {
+      throw new BadRequestException('Cannot unsend messages in a closed conversation.');
+    }
+
+    const message = await this.prisma.customerMessage.findFirst({
+      where: {
+        conversationId: conv.id,
+        OR: [{ id: messageId }, { clientMessageId: messageId }],
+      },
+    });
+    if (!message) throw new NotFoundException('Message not found');
+    if (message.senderId !== sender.id || message.senderType !== sender.role) {
+      throw new ForbiddenException('You can only unsend your own messages.');
+    }
+
+    const now = new Date();
+    // Preserve flagged messages' original text for safety/moderation audits; clear unflagged text.
+    const updated = await this.prisma.customerMessage.update({
+      where: { id: message.id },
+      data: {
+        isDeleted: true,
+        deletedAt: now,
+        deletedBy: sender.id,
+        ...(message.isFlagged ? {} : { text: null, attachmentUrl: null, attachmentType: null }),
+      },
+    });
+
+    await this.recomputeLastMessage(conv.id);
+    const formatted = formatClientMessage(updated);
+    const eventPayload = {
+      conversationId: conv.id,
+      bookingId: conv.bookingId,
+      messageId: message.id,
+      clientMessageId: message.clientMessageId || null,
+      deletedAt: now.toISOString(),
+      deletedBy: sender.id,
+      message: formatted,
+    };
+    this.chatGateway.broadcastMessageDeleted(conv.id, eventPayload);
+    if (conv.companionId) {
+      this.relayChatEventToCompanionBackend(conv, 'message_deleted', eventPayload).catch(() => {});
+    }
+    return { success: true, ...eventPayload };
+  }
+
+  private async recomputeLastMessage(conversationId: string) {
+    const latest = await this.prisma.customerMessage.findFirst({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!latest) return;
+    const label = latest.isDeleted
+      ? 'This message was unsent'
+      : latest.attachmentUrl && (!latest.text || latest.text === '[Attachment]')
+      ? latest.attachmentType === 'video'
+        ? '🎥 Video'
+        : '📷 Photo'
+      : latest.text || '[Attachment]';
+    await this.prisma.customerConversation
+      .update({
+        where: { id: conversationId },
+        data: { lastMessage: label, lastMessageAt: latest.createdAt },
+      })
+      .catch(() => {});
   }
 
   // ── 8. Search Messages within Authorized Conversation ──────────────────────
@@ -756,6 +1058,29 @@ export class ChatService {
 
     this.logger.log(`Moderator ${staffId} applied ${decision.action} on message ${messageId}`);
     return { success: true, message: updated };
+  }
+
+  // ── Helper: Relay chat lifecycle event to Companion Backend via S2S ────────
+  private async relayChatEventToCompanionBackend(conv: any, event: string, payload: any) {
+    const companionApiUrl = (process.env.COMPANION_API_URL || 'http://localhost:4001').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (!internalSecret) return;
+
+    await fetch(`${companionApiUrl}/api/v1/internal/chat/event`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Internal-Service-Key': internalSecret,
+      },
+      body: JSON.stringify({
+        companionId: conv.companionId,
+        bookingId: conv.bookingId,
+        conversationId: conv.id,
+        event,
+        payload,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
   }
 
   // ── Helper: Relay message to Companion Backend via S2S ─────────────────────
@@ -966,6 +1291,7 @@ export class ChatService {
       callId: string;
       event: string;
       bookingId?: string;
+      callType?: 'audio' | 'video';
       data?: any;
     },
   ) {
@@ -1021,9 +1347,11 @@ export class ChatService {
       }
     }
 
+    const callType: 'audio' | 'video' = payload.callType === 'video' ? 'video' : 'audio';
     const signal = {
       callId: payload.callId,
       event: payload.event,
+      callType,
       bookingId: payload.bookingId || conv.bookingId || undefined,
       conversationId: conv.id,
       companionId: conv.companionId || undefined,

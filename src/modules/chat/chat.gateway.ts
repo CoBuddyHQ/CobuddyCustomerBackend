@@ -6,14 +6,15 @@ import {
   ConnectedSocket,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   WsException,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { Logger, Inject, Optional, forwardRef } from '@nestjs/common';
+import { Logger, Inject, Optional, forwardRef, OnModuleDestroy } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ChatService } from './chat.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { RedisService } from '../../common/redis/redis.service';
+import { RedisService, SessionRevocationEvent } from '../../common/redis/redis.service';
 import { parseCorsOrigin } from '../../config/redis';
 
 @WebSocketGateway({
@@ -23,13 +24,14 @@ import { parseCorsOrigin } from '../../config/redis';
   },
   namespace: 'chat',
 })
-export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, OnGatewayInit, OnModuleDestroy {
   @WebSocketServer()
   server: Server;
 
   private readonly logger = new Logger(ChatGateway.name);
   // Real presence map: userId -> active socket count
   private readonly presenceMap = new Map<string, number>();
+  private unsubscribeRevocation: (() => void) | null = null;
 
   constructor(
     @Inject(forwardRef(() => ChatService))
@@ -38,6 +40,32 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     private readonly prisma: PrismaService,
     @Optional() private readonly redisService?: RedisService,
   ) {}
+
+  afterInit() {
+    if (this.redisService && !this.unsubscribeRevocation) {
+      this.unsubscribeRevocation = this.redisService.onSessionRevoked((event) => {
+        this.forceDisconnectRevokedSession(event);
+      });
+    }
+  }
+
+  onModuleDestroy() {
+    this.unsubscribeRevocation?.();
+    this.unsubscribeRevocation = null;
+  }
+
+  public forceDisconnectRevokedSession(event: SessionRevocationEvent) {
+    if (!this.server) return;
+    const room = event.sid && !event.all ? `sid_${event.sid}` : `user_${event.userId}`;
+    this.server.to(room).emit('session_revoked', {
+      reason: event.reason || 'session_revoked',
+      sid: event.sid || null,
+      all: Boolean(event.all),
+    });
+    if (typeof (this.server.in(room) as any)?.disconnectSockets === 'function') {
+      (this.server.in(room) as any).disconnectSockets(true);
+    }
+  }
 
   public isUserOnline(userId?: string | null): boolean {
     if (!userId) return false;
@@ -117,24 +145,61 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
       const userId = String(payload.sub);
       const role = verifiedRole;
+      const sid = payload.sid ? String(payload.sid) : null;
+
+      if (role === 'customer') {
+        if (sid && this.redisService && (await this.redisService.isSidRevoked(sid))) {
+          client.emit('session_revoked', { reason: 'session_revoked', sid, all: false });
+          client.disconnect();
+          return;
+        }
+        if (this.prisma?.customer?.findUnique) {
+          const customer = await this.prisma.customer
+            .findUnique({
+              where: { id: userId },
+              select: { accountStatus: true, tokenVersion: true },
+            })
+            .catch(() => null);
+          if (!customer || ['deleted', 'deactivated', 'suspended'].includes(customer.accountStatus)) {
+            client.emit('session_revoked', { reason: 'account_inactive', sid, all: true });
+            client.disconnect();
+            return;
+          }
+          if (Number(payload.tv ?? 0) < Number((customer as any).tokenVersion ?? 0)) {
+            client.emit('session_revoked', { reason: 'logout_all', sid, all: true });
+            client.disconnect();
+            return;
+          }
+        }
+        if (sid && this.prisma?.customerRefreshToken?.findUnique) {
+          const sess = await this.prisma.customerRefreshToken
+            .findUnique({ where: { sid }, select: { revokedAt: true, expiresAt: true } })
+            .catch(() => null);
+          if (!sess || sess.revokedAt || sess.expiresAt < new Date()) {
+            client.emit('session_revoked', { reason: 'session_revoked', sid, all: false });
+            client.disconnect();
+            return;
+          }
+        }
+      }
 
       client.data.user = {
         id: userId,
         role,
+        sid,
         name: payload.name || payload.displayName || (role === 'companion' ? 'Companion' : role === 'staff' ? 'Staff Operator' : 'Customer'),
       };
       if (typeof client.join === 'function') {
         await client.join(`user_${userId}`);
+        if (sid) {
+          await client.join(`sid_${sid}`);
+        }
       }
 
-      // Update real presence
+      // Update real presence without blocking handshake on Redis or broadcasting globally
       const count = (this.presenceMap.get(userId) || 0) + 1;
       this.presenceMap.set(userId, count);
-      await this.redisService?.setWithTtl(`presence:${userId}`, String(count), 3600).catch(() => {});
-
-      if (count === 1) {
-        this.server.emit('presence_change', { userId, isOnline: true });
-      }
+      void this.redisService?.setWithTtl(`presence:${userId}`, String(count), 3600).catch(() => {});
 
       this.logger.log(`Socket ${client.id} authenticated as ${role}: ${userId} (active: ${count})`);
     } catch (err: any) {
@@ -150,7 +215,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       if (count <= 0) {
         this.presenceMap.delete(user.id);
         void this.redisService?.del(`presence:${user.id}`).catch(() => {});
-        this.server.emit('presence_change', { userId: user.id, isOnline: false });
         this.logger.log(`User ${user.id} went offline`);
       } else {
         this.presenceMap.set(user.id, count);
@@ -197,7 +261,6 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
       throw new WsException('Conversation not found');
     }
 
-    // Verify user is authorized participant
     if (user.role === 'customer' && conversation.customerId !== user.id) {
       throw new WsException('Forbidden: You are not a participant in this conversation');
     }
@@ -241,6 +304,34 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
     }
   }
 
+  @SubscribeMessage('mark_delivered')
+  async handleMarkDelivered(
+    @MessageBody() data: { conversationId: string; messageIds?: string[] },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const user = client.data?.user;
+    if (!user || !data?.conversationId) return;
+    try {
+      return await this.chatService.markAsDelivered(user, data.conversationId, data.messageIds);
+    } catch {
+      return;
+    }
+  }
+
+  @SubscribeMessage('mark_read')
+  async handleMarkRead(
+    @MessageBody() data: { conversationId: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const user = client.data?.user;
+    if (!user || !data?.conversationId) return;
+    try {
+      return await this.chatService.markAsRead(user, data.conversationId);
+    } catch {
+      return;
+    }
+  }
+
   // ── Typing Indicator ───────────────────────────────────────────────────────
   @SubscribeMessage('typing')
   handleTyping(
@@ -260,17 +351,48 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   // ── Broadcast Helpers ──────────────────────────────────────────────────────
-  public broadcastNewMessage(conversationId: string, message: any) {
+  public broadcastNewMessage(conversationId: string, message: any, recipientUserId?: string | null) {
     const room = `conversation_${conversationId}`;
     if (this.server) {
       this.server.to(room).emit('new_message', message);
       this.server.to(room).emit('receive_message', message);
+      if (recipientUserId) {
+        this.server.to(`user_${recipientUserId}`).emit('new_message', message);
+      }
     }
   }
 
-  public broadcastReadReceipt(conversationId: string, userId: string, role: string) {
+  public broadcastDeliveryReceipt(conversationId: string, payload: any, recipientUserId?: string | null) {
+    if (!this.server) return;
     const room = `conversation_${conversationId}`;
-    this.server.to(room).emit('messages_read', { conversationId, userId, role });
+    this.server.to(room).emit('message_delivered', payload);
+    if (recipientUserId) {
+      this.server.to(`user_${recipientUserId}`).emit('message_delivered', payload);
+    }
+  }
+
+  public broadcastReadReceipt(conversationId: string, userId: string, role: string, readAt?: string) {
+    if (!this.server) return;
+    const room = `conversation_${conversationId}`;
+    this.server.to(room).emit('messages_read', {
+      conversationId,
+      userId,
+      role,
+      readAt: readAt || new Date().toISOString(),
+    });
+  }
+
+  public broadcastMessageEdited(conversationId: string, message: any) {
+    if (!this.server) return;
+    this.server.to(`conversation_${conversationId}`).emit('message_edited', {
+      conversationId,
+      message,
+    });
+  }
+
+  public broadcastMessageDeleted(conversationId: string, payload: any) {
+    if (!this.server) return;
+    this.server.to(`conversation_${conversationId}`).emit('message_deleted', payload);
   }
 
   public emitCallSignalToUser(userId: string, signal: any) {

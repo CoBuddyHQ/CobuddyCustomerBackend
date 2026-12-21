@@ -46,9 +46,11 @@ import { AppController } from './app.controller';
     ServeStaticModule.forRoot({
       rootPath: join(process.cwd(), 'uploads', 'public'),
       serveRoot: '/uploads/public',
+      serveStaticOptions: { maxAge: '365d', immutable: true },
     }, {
       rootPath: join(process.cwd(), 'uploads', 'profiles'),
       serveRoot: '/uploads/profiles',
+      serveStaticOptions: { maxAge: '365d', immutable: true },
     }),
     PrismaModule,
     AuthModule,

@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Patch, Param, Body, Query, UseGuards } from '@nestjs/common';
+import { Controller, Get, Post, Patch, Delete, Param, Body, Query, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiQuery } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
@@ -75,12 +75,56 @@ export class ChatController {
     );
   }
 
+  @Patch('conversations/:id/delivered')
+  @ApiOperation({ summary: 'Mark messages in conversation as delivered' })
+  markAsDelivered(
+    @CurrentCustomer() customer: any,
+    @Param('id') id: string,
+    @Body() body?: { messageIds?: string[] },
+  ) {
+    return this.chatService.markAsDelivered(
+      { role: 'customer', id: customer.id },
+      id,
+      body?.messageIds,
+    );
+  }
+
   @Patch('conversations/:id/read')
   @ApiOperation({ summary: 'Mark conversation as read' })
   markAsRead(@CurrentCustomer() customer: any, @Param('id') id: string) {
     return this.chatService.markAsRead(
       { role: 'customer', id: customer.id },
       id,
+    );
+  }
+
+  @Patch('conversations/:id/messages/:messageId')
+  @ApiOperation({ summary: 'Edit own chat message within 15 minutes' })
+  editMessage(
+    @CurrentCustomer() customer: any,
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+    @Body() body: { text: string },
+  ) {
+    return this.chatService.editMessage(
+      { role: 'customer', id: customer.id, name: customer.name },
+      id,
+      messageId,
+      body?.text,
+    );
+  }
+
+  @Delete('conversations/:id/messages/:messageId')
+  @ApiOperation({ summary: 'Unsend / delete own chat message' })
+  deleteMessage(
+    @CurrentCustomer() customer: any,
+    @Param('id') id: string,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.chatService.deleteMessage(
+      { role: 'customer', id: customer.id, name: customer.name },
+      id,
+      messageId,
     );
   }
 
@@ -125,9 +169,17 @@ export class ChatController {
         | 'call_decline'
         | 'call_busy'
         | 'call_end'
+        | 'call_missed'
+        | 'call_cancel'
+        | 'call_expired'
+        | 'call_video_toggle'
+        | 'call_upgrade_request'
+        | 'call_upgrade_accept'
+        | 'call_upgrade_decline'
         | 'webrtc_offer'
         | 'webrtc_answer'
         | 'webrtc_ice';
+      callType?: 'audio' | 'video';
       bookingId?: string;
       data?: any;
     },

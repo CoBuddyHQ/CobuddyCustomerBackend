@@ -64,14 +64,14 @@ export class AccountController {
   @Get('sessions')
   @ApiOperation({ summary: 'Get active logged-in device sessions' })
   getActiveSessions(@CurrentCustomer() customer: any) {
-    return this.accountService.getActiveSessions(customer.id);
+    return this.accountService.getActiveSessions(customer.id, customer.currentSid);
   }
 
   @UseGuards(JwtAuthGuard)
   @Delete('sessions/:id')
   @ApiOperation({ summary: 'Revoke active session' })
   revokeSession(@CurrentCustomer() customer: any, @Param('id') id: string) {
-    return this.accountService.revokeSession(customer.id, id);
+    return this.accountService.revokeSession(customer.id, id, customer.currentSid);
   }
 
   @UseGuards(JwtAuthGuard)

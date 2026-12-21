@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Body,
   Query,
@@ -75,6 +76,21 @@ export class InternalChatController {
     );
   }
 
+  @Patch('companion/:companionId/conversations/:conversationId/delivered')
+  @ApiOperation({ summary: 'Internal S2S mark messages delivered by companion' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  markCompanionDelivered(
+    @Param('companionId') companionId: string,
+    @Param('conversationId') conversationId: string,
+    @Body() body?: { messageIds?: string[] },
+  ) {
+    return this.chatService.markAsDelivered(
+      { role: 'companion', id: companionId },
+      conversationId,
+      body?.messageIds,
+    );
+  }
+
   @Patch('companion/:companionId/conversations/:conversationId/read')
   @ApiOperation({ summary: 'Internal S2S mark conversation read by companion' })
   @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
@@ -85,6 +101,38 @@ export class InternalChatController {
     return this.chatService.markAsRead(
       { role: 'companion', id: companionId },
       conversationId,
+    );
+  }
+
+  @Patch('companion/:companionId/conversations/:conversationId/messages/:messageId')
+  @ApiOperation({ summary: 'Internal S2S edit message by companion' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  editCompanionMessage(
+    @Param('companionId') companionId: string,
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+    @Body() body: { text: string },
+  ) {
+    return this.chatService.editMessage(
+      { role: 'companion', id: companionId },
+      conversationId,
+      messageId,
+      body?.text,
+    );
+  }
+
+  @Delete('companion/:companionId/conversations/:conversationId/messages/:messageId')
+  @ApiOperation({ summary: 'Internal S2S unsend/delete message by companion' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  deleteCompanionMessage(
+    @Param('companionId') companionId: string,
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.chatService.deleteMessage(
+      { role: 'companion', id: companionId },
+      conversationId,
+      messageId,
     );
   }
 
