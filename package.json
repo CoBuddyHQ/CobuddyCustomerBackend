@@ -104,6 +104,8 @@
     "seed": "ts-node prisma/seed.ts"
   },
   "overrides": {
+    "axios": "1.23.0",
+    "mysql2": "3.27.0",
     "multer": "^2.5.0",
     "js-yaml@^5.0.0": "5.4.3",
     "effect@^3.0.0": "3.22.6",
