@@ -273,7 +273,29 @@ describe('BookingService authoritative pricing', () => {
     expect(companionClient.getCompanionById).not.toHaveBeenCalled();
   });
 
-  it('does not cancel a paid booking or create a fake wallet refund when provider refunds are unavailable', async () => {
+  it('cancels a paid booking as pending_retry without creating a fake wallet refund when provider refunds are unavailable', async () => {
+    const futureDate = new Date(Date.now() + 72 * 60 * 60 * 1000);
+    const tx = {
+      customerBooking: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          id: 'booking-1',
+          customerId: 'customer-1',
+          status: 'cancelled',
+          paymentStatus: 'completed',
+          refundStatus: 'pending_retry',
+          refundAmount: 100,
+          refundId: null,
+          date: futureDate,
+          durationHours: 1,
+          totalAmount: 100,
+          sessions: [],
+        }),
+      },
+      customerSession: { updateMany: jest.fn() },
+      customerWallet: { upsert: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: { create: jest.fn().mockResolvedValue({}) },
+    };
     const prisma = {
       customerBooking: {
         findFirst: jest.fn().mockResolvedValue({
@@ -281,22 +303,28 @@ describe('BookingService authoritative pricing', () => {
           customerId: 'customer-1',
           status: 'confirmed',
           paymentStatus: 'completed',
-          date: new Date(Date.now() + 72 * 60 * 60 * 1000),
+          date: futureDate,
           totalAmount: 100,
         }),
         update: jest.fn(),
       },
-      $transaction: jest.fn(),
+      $transaction: jest.fn((cb: any) => cb(tx)),
     };
     const service = new BookingService(prisma as any, undefined);
 
-    await expect(
-      service.cancelBooking('customer-1', 'booking-1', {
-        reason: 'Changed plans',
-      } as any),
-    ).rejects.toBeInstanceOf(ServiceUnavailableException);
-    expect(prisma.customerBooking.update).not.toHaveBeenCalled();
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    const res = await service.cancelBooking('customer-1', 'booking-1', {
+      reason: 'Changed plans',
+    } as any);
+    expect(res.status).toBe('cancelled');
+    expect(res.paymentStatus).toBe('completed');
+    expect(res.cancellationSummary.refundStatus).toBe('pending_retry');
+    expect(res.cancellationSummary.refundId).toBeNull();
+    expect(res.cancellationSummary.refundRetryable).toBe(true);
+    expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
+    expect(tx.customerWallet.updateMany).toHaveBeenCalledWith({
+      where: { customerId: 'customer-1' },
+      data: { pendingRefunds: { increment: 100 } },
+    });
   });
 
   it('returns zero refund on cancellation when the booking has never been paid', async () => {

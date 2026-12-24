@@ -224,13 +224,20 @@ export class SystemController {
     const keyId = process.env.RAZORPAY_KEY_ID || '';
     const hasRazorpay = Boolean(keyId && process.env.RAZORPAY_KEY_SECRET);
     const isTestMode = keyId.startsWith('rzp_test_');
-    const isLiveMode = keyId.startsWith('rzp_live_') && process.env.ALLOW_LIVE_PAYMENTS === 'true' && process.env.NODE_ENV === 'production';
+    const isProd = process.env.NODE_ENV === 'production';
+    const isLiveMode = keyId.startsWith('rzp_live_') && process.env.ALLOW_LIVE_PAYMENTS === 'true' && isProd;
+    const hasLiveCreditsApproved = process.env.ALLOW_LIVE_CREDIT_REFUNDS === 'true';
     const paymentsEnabled = hasRazorpay && (isTestMode || isLiveMode);
+    const addMoneyMode = isTestMode && !isProd ? 'test' : isProd && hasLiveCreditsApproved ? 'live' : 'disabled';
+    const creditRefundMode = isProd && hasLiveCreditsApproved ? 'live' : !isProd ? 'demo' : 'disabled';
     const features = {
       simulatedPayments: false,
       testModePayments: isTestMode && hasRazorpay,
       checkoutEnabled: paymentsEnabled,
-      walletTopupEnabled: paymentsEnabled,
+      creditsOnly: true,
+      addMoneyMode,
+      creditRefundMode,
+      walletTopupEnabled: addMoneyMode !== 'disabled' && paymentsEnabled,
       withdrawalsEnabled: false,
       refundsEnabled: paymentsEnabled,
       tipsEnabled: paymentsEnabled,
@@ -240,6 +247,9 @@ export class SystemController {
     const adminValues = {
       ...SystemController.buildLiveAdminValues(bundle),
       paymentMode: isTestMode ? 'test' : isLiveMode ? 'live' : 'unconfigured',
+      creditsOnly: true,
+      addMoneyMode,
+      creditRefundMode,
       testModeLabel: isTestMode ? 'TEST MODE – NO REAL CHARGE' : null,
       features,
     };

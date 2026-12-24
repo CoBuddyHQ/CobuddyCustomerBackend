@@ -324,31 +324,42 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
 
   it('executes real Razorpay refund on paid booking cancellation and refuses to cancel if provider refund fails', async () => {
     const futureDate = new Date(Date.now() + 72 * 3600 * 1000);
-    const tx: any = {
-      customerBooking: { update: jest.fn(async ({ data }: any) => ({ id: 'bk-paid', customerId: 'cust-1', bookingRef: 'CB-7H4K9M2P', baseRate: 800, baseTotal: 800, platformFee: 80, taxAmount: 120, totalAmount: 1000, date: futureDate, time: '14:00', durationHours: 1, ...data })) },
+    const bookingRecord = {
+      id: 'bk-paid',
+      bookingRef: 'CB-7H4K9M2P',
+      customerId: 'cust-1',
+      companionId: 'comp-1',
+      companionName: 'QA Buddy',
+      status: 'confirmed',
+      paymentStatus: 'completed',
+      totalAmount: 1000,
+      date: futureDate,
+      time: '14:00',
+      durationHours: 1,
+      baseTotal: 800,
+      platformFee: 80,
+      taxAmount: 120,
+      venueName: 'Cafe',
+      refundStatus: null,
+    };
+    const tx = {
+      customerBooking: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUnique: jest.fn().mockResolvedValue({
+          ...bookingRecord,
+          status: 'cancelled',
+          refundStatus: 'processing',
+          refundId: 'rfnd_rzp_999',
+        }),
+        update: jest.fn().mockResolvedValue({ ...bookingRecord, status: 'cancelled' }),
+      },
       customerSession: { updateMany: jest.fn() },
-      customerWallet: { upsert: jest.fn() },
+      customerWallet: { upsert: jest.fn(), updateMany: jest.fn() },
       customerTransaction: { create: jest.fn() },
     };
     const prisma: any = {
       customerBooking: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'bk-paid',
-          bookingRef: 'CB-7H4K9M2P',
-          customerId: 'cust-1',
-          companionId: 'comp-1',
-          companionName: 'QA Buddy',
-          status: 'confirmed',
-          paymentStatus: 'completed',
-          totalAmount: 1000,
-          date: futureDate,
-          time: '14:00',
-          durationHours: 1,
-          baseTotal: 800,
-          platformFee: 80,
-          taxAmount: 120,
-          venueName: 'Cafe',
-        }),
+        findFirst: jest.fn().mockResolvedValue(bookingRecord),
       },
       customerRazorpayOrder: {
         findFirst: jest.fn().mockResolvedValue({
@@ -367,16 +378,18 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
 
     const bookingService = new BookingService(prisma, companionClient);
 
-    // Provider error -> fail closed, do NOT mark cancelled or refunded
+    // Provider error -> record cancelled + refundStatus pending_retry (NO fake refund ID or refunded status)
     const fetchFail = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
       ok: false,
       status: 502,
       json: async () => ({}),
     } as Response);
-    await expect(
-      bookingService.cancelBooking('cust-1', 'bk-paid', { reason: 'Change of plans' } as any),
-    ).rejects.toBeInstanceOf(ServiceUnavailableException);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+    const pendingRes = await bookingService.cancelBooking('cust-1', 'bk-paid', { reason: 'Change of plans' } as any);
+    expect(pendingRes.cancellationSummary.refundStatus).toBe('pending_retry');
+    expect(pendingRes.cancellationSummary.refundId).toBeNull();
+    expect(pendingRes.cancellationSummary.refundRetryable).toBe(true);
+    expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
+    tx.customerTransaction.create.mockClear();
     fetchFail.mockRestore();
 
     // Provider returns refund id -> cancel + record Razorpay refund without inflating wallet
@@ -390,8 +403,10 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(tx.customerTransaction.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
-          paymentSource: 'Razorpay',
+          paymentSource: 'Razorpay (Test Mode)',
           referenceId: 'rfnd_rzp_999',
+          status: 'pending',
+          isTestMode: true,
         }),
       }),
     );

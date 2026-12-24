@@ -759,22 +759,84 @@ export class CompanionClientService {
   }
 
   // ── POST /api/v1/internal/sessions/:bookingId/extend (Companion Backend) ────
-  async extendSession(bookingId: string, extraMinutes: number) {
+  async extendSession(_bookingId: string, _extraMinutes: number) {
+    throw new ServiceUnavailableException(
+      'Direct unverified session extension is disabled. Use the approval + verified payment extension flow.',
+    );
+  }
+
+  // ── POST /api/v1/internal/sessions/:bookingId/extensions/notify ────────────
+  async notifySessionExtension(
+    bookingId: string,
+    payload: {
+      extensionId: string;
+      status: string;
+      extraMinutes: number;
+      priceAmount: number;
+      companionEarning: number;
+      currentEndTime: string;
+      proposedEndTime: string;
+      expiresAt: string;
+      customerId: string;
+      customerInitials?: string;
+      declineReason?: string | null;
+      event?: 'requested' | 'cancelled' | 'expired' | 'payment_pending' | 'payment_failed';
+    },
+  ) {
     const correlationId = crypto.randomUUID();
-    const endpoint = `${this.companionApiUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/extend`;
+    const endpoint = `${this.companionApiUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/extensions/notify`;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: this.getHeaders(correlationId),
-        body: JSON.stringify({ extraMinutes }),
+        body: JSON.stringify(payload),
         signal: AbortSignal.timeout(12000),
       });
       if (!res.ok) {
-        this.logger.warn(`[CompanionClient] [${correlationId}] Extend session returned ${res.status}`);
+        this.logger.warn(`[CompanionClient] [${correlationId}] Extension notify returned ${res.status}`);
+        return { synced: false, status: res.status };
       }
-      return await res.json().catch(() => ({}));
+      const json = await res.json().catch(() => ({}));
+      return { synced: true, ...(json?.data ?? json) };
     } catch (e: any) {
-      this.logger.warn(`[CompanionClient] [${correlationId}] Extend session S2S error: ${e.message}`);
+      this.logger.warn(`[CompanionClient] [${correlationId}] Extension notify S2S error: ${e.message}`);
+      return { synced: false };
+    }
+  }
+
+  // ── POST /api/v1/internal/sessions/:bookingId/extensions/apply-paid ────────
+  async applyPaidSessionExtension(
+    bookingId: string,
+    payload: {
+      extensionId: string;
+      extraMinutes: number;
+      companionEarning: number;
+      endsAt: string;
+      totalMinutes: number;
+      extensionMinutes: number;
+      paymentId: string;
+      paidAt: string;
+      version: number;
+    },
+  ) {
+    const correlationId = crypto.randomUUID();
+    const endpoint = `${this.companionApiUrl}/api/v1/internal/sessions/${encodeURIComponent(bookingId)}/extensions/apply-paid`;
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.getHeaders(correlationId),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) {
+        this.logger.warn(`[CompanionClient] [${correlationId}] Apply paid extension returned ${res.status}`);
+        return { synced: false, status: res.status };
+      }
+      const json = await res.json().catch(() => ({}));
+      return { synced: true, ...(json?.data ?? json) };
+    } catch (e: any) {
+      this.logger.warn(`[CompanionClient] [${correlationId}] Apply paid extension S2S error: ${e.message}`);
+      return { synced: false };
     }
   }
 

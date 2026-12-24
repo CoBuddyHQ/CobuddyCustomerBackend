@@ -127,6 +127,40 @@ export class PaymentController {
     return this.paymentService.markHostedCheckoutFailed(orderId, token || '', body);
   }
 
+  @Post('tip/create-order')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Create verified Razorpay order for session gratuity tip' })
+  createTipOrder(
+    @CurrentCustomer() customer: { id: string },
+    @Body() body: { sessionId: string; amount: number },
+  ) {
+    if (!body?.sessionId) throw new BadRequestException('sessionId is required');
+    return this.paymentService.createTipOrder(customer.id, body.sessionId, body.amount);
+  }
+
+  @Post('tip/verify')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Verify Razorpay gratuity tip signature and capture status' })
+  verifyTipPayment(
+    @CurrentCustomer() customer: { id: string },
+    @Body() body: VerifyPaymentDto,
+  ) {
+    return this.paymentService.verifyTipPayment(customer.id, body);
+  }
+
+  @Post('extension/verify')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('customer-jwt')
+  @ApiOperation({ summary: 'Verify Razorpay session extension payment signature and capture status' })
+  verifyExtensionPayment(
+    @CurrentCustomer() customer: { id: string },
+    @Body() body: VerifyPaymentDto,
+  ) {
+    return this.paymentService.verifyExtensionPayment(customer.id, body);
+  }
+
   @Post('add-money/create-order')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('customer-jwt')

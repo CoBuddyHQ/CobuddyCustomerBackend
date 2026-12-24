@@ -13,13 +13,18 @@ import {
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiHeader } from '@nestjs/swagger';
 import { InternalServiceGuard } from '../../common/guards/internal-service.guard';
+import { Optional, BadRequestException } from '@nestjs/common';
 import { ChatService } from './chat.service';
+import { ChatGateway } from './chat.gateway';
 
 @ApiTags('Internal - Chat')
 @Controller('internal/chat')
 @UseGuards(InternalServiceGuard)
 export class InternalChatController {
-  constructor(private readonly chatService: ChatService) {}
+  constructor(
+    private readonly chatService: ChatService,
+    @Optional() private readonly chatGateway?: ChatGateway,
+  ) {}
 
   // ─── Companion S2S Endpoints ───────────────────────────────────────────────
 
@@ -222,6 +227,56 @@ export class InternalChatController {
     @Body() body: { action: string; note?: string; staffId: string },
   ) {
     return this.chatService.adminDecideFlaggedMessage(messageId, body, body.staffId);
+  }
+
+  @Post('location-relay')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Internal S2S relay of authorized booking live location to booking-scoped room (never logs coords)' })
+  @ApiHeader({ name: 'X-Internal-Service-Key', required: true })
+  relayBookingLocation(
+    @Body()
+    body: {
+      bookingId: string;
+      stopped?: boolean;
+      reason?: string;
+      userType?: 'COMPANION' | 'CUSTOMER';
+      latitude?: number;
+      longitude?: number;
+      accuracy?: number | null;
+      heading?: number | null;
+      timestamp?: string;
+    },
+  ) {
+    const bookingId = String(body?.bookingId || '').trim();
+    if (!bookingId || bookingId.length > 100) {
+      throw new BadRequestException('bookingId is required');
+    }
+    if (body.stopped) {
+      this.chatGateway?.emitBookingLocationStopped(bookingId, body.reason || 'stopped');
+      return { relayed: true, active: false };
+    }
+    if (
+      typeof body.latitude !== 'number' ||
+      !Number.isFinite(body.latitude) ||
+      Math.abs(body.latitude) > 90 ||
+      typeof body.longitude !== 'number' ||
+      !Number.isFinite(body.longitude) ||
+      Math.abs(body.longitude) > 180
+    ) {
+      throw new BadRequestException('Valid latitude and longitude are required');
+    }
+    const timestamp = body.timestamp ? new Date(body.timestamp).toISOString() : new Date().toISOString();
+    this.chatGateway?.emitBookingLocationUpdate(bookingId, {
+      bookingId,
+      userType: body.userType === 'CUSTOMER' ? 'CUSTOMER' : 'COMPANION',
+      latitude: body.latitude,
+      longitude: body.longitude,
+      accuracy: typeof body.accuracy === 'number' && Number.isFinite(body.accuracy) ? body.accuracy : null,
+      heading: typeof body.heading === 'number' && Number.isFinite(body.heading) ? body.heading : null,
+      timestamp,
+      isStale: false,
+    });
+    return { relayed: true, active: true };
   }
 }
 

@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ForbiddenException,
   ServiceUnavailableException,
   Optional,
 } from '@nestjs/common';
@@ -34,13 +35,25 @@ export class WalletService {
     );
     const kycVerifiedMax = bundle?.systemConfig?.walletBalanceLimits?.kycVerifiedMax ?? null;
 
+    const isProd = process.env.NODE_ENV === 'production';
+    const hasLiveCreditsApproved = process.env.ALLOW_LIVE_CREDIT_REFUNDS === 'true';
+    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const isTestGateway = Boolean(keyId) && !keyId.startsWith('rzp_live_');
+
     return {
       balance: wallet.balance,
+      paidCredits: Number((wallet as any).paidCredits ?? 0),
+      promoCredits: Number((wallet as any).promoCredits ?? 0),
+      testCredits: Number((wallet as any).testCredits ?? 0),
       pendingRefunds: wallet.pendingRefunds,
       escrowHeld: wallet.escrowHeld,
       currency: wallet.currency,
       kycStatus: customer?.kycStatus ?? 'unverified',
       kycLimit: customer?.kycStatus !== 'verified' ? nonKycMax : kycVerifiedMax,
+      creditsOnly: true,
+      withdrawalsEnabled: false,
+      addMoneyMode: isTestGateway && !isProd ? 'test' : isProd && hasLiveCreditsApproved ? 'live' : 'disabled',
+      creditRefundMode: hasLiveCreditsApproved && isProd ? 'live' : !isProd ? 'demo' : 'disabled',
     };
   }
 
@@ -100,14 +113,20 @@ export class WalletService {
     maskedNumber?: string;
     isDefault?: boolean;
   }) {
+    const rawType = String(data?.type || '').trim().toLowerCase();
+    if (rawType === 'bank_account') {
+      throw new ForbiddenException(
+        'Bank-account linking for withdrawals is disabled. CoBuddy Credits are booking-only and cannot be withdrawn.',
+      );
+    }
     if (!this.isSimulatedPaymentsEnabled()) {
       throw new ServiceUnavailableException(
         'Secure payment-method tokenization is not configured. No payment method was stored.',
       );
     }
 
-    const type = String(data?.type || '').trim().toLowerCase();
-    if (!['upi', 'card', 'netbanking', 'wallet', 'bank_account'].includes(type)) {
+    const type = rawType;
+    if (!['upi', 'card', 'netbanking', 'wallet'].includes(type)) {
       throw new BadRequestException('Unsupported payment method type.');
     }
 
@@ -195,40 +214,10 @@ export class WalletService {
     });
   }
 
-  async addBankAccount(customerId: string, data: { accName: string; accNumber: string; ifsc: string }) {
-    if (!this.isSimulatedPaymentsEnabled()) {
-      throw new ServiceUnavailableException(
-        'Bank-account verification is not configured. No bank account was saved.',
-      );
-    }
-
-    const accName = String(data?.accName || '').trim();
-    const cleanAcc = String(data?.accNumber || '').replace(/\s+/g, '');
-    const ifsc = String(data?.ifsc || '').trim().toUpperCase();
-
-    if (!accName || accName.length < 2) {
-      throw new BadRequestException('Account holder name is required.');
-    }
-    if (!/^\d{9,18}$/.test(cleanAcc)) {
-      throw new BadRequestException('Bank account number must be 9 to 18 digits.');
-    }
-    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
-      throw new BadRequestException('Enter a valid 11-character IFSC code.');
-    }
-
-    const masked = `••••${cleanAcc.slice(-4)}`;
-    return this.prisma.customerPaymentMethod.create({
-      data: {
-        customerId,
-        type: 'bank_account',
-        title: `${accName} • ${ifsc.slice(0, 4)}`,
-        sub: `${masked} • ${ifsc}`,
-        icon: 'bank',
-        maskedNumber: masked,
-        isVerified: true,
-        isDefault: false,
-      },
-    });
+  async addBankAccount(_customerId: string, _data: { accName: string; accNumber: string; ifsc: string }) {
+    throw new ForbiddenException(
+      'Bank-account linking for customer withdrawals is permanently disabled. CoBuddy Credits are for eligible bookings only.',
+    );
   }
 
   async deleteBankAccount(customerId: string, id: string) {
@@ -237,92 +226,178 @@ export class WalletService {
     });
     if (!bank) throw new NotFoundException('Bank account not found');
     await this.prisma.customerPaymentMethod.delete({ where: { id } });
-    return { message: 'Bank account deleted successfully' };
+    return { message: 'Legacy bank account removed successfully' };
   }
 
-  async getWithdrawalMethods(customerId: string) {
-    const methods = await this.prisma.customerPaymentMethod.findMany({
-      where: { customerId, isVerified: true, type: { in: ['bank_account', 'upi'] } },
-      orderBy: { createdAt: 'desc' },
-    });
-    return methods.map((m) => ({
-      id: m.id,
-      type: m.type === 'bank_account' ? 'bank' : 'upi',
-      title: m.title,
-      sub: m.sub ?? m.maskedNumber ?? '',
-      icon: m.icon ?? (m.type === 'bank_account' ? 'bank' : 'cellphone-wireless'),
-      isDefault: m.isDefault,
-    }));
+  async getWithdrawalMethods(_customerId: string) {
+    // Withdrawals are permanently disabled for customer credits.
+    return [];
   }
 
-  async withdrawMoney(customerId: string, data: { amount: number; methodId?: string; type?: string }) {
-    if (!this.isSimulatedPaymentsEnabled()) {
-      throw new ServiceUnavailableException(
-        'Payout processing is not configured. No funds were debited or transfer initiated.',
-      );
-    }
+  async withdrawMoney(_customerId: string, _data: { amount: number; methodId?: string; type?: string }) {
+    throw new ForbiddenException(
+      'Customer withdrawals are disabled in every environment. CoBuddy Credits can only be used for eligible CoBuddy bookings.',
+    );
+  }
 
-    const amount = Number(data?.amount);
-    if (!Number.isFinite(amount) || amount < 100 || Math.round(amount * 100) !== amount * 100) {
-      throw new BadRequestException('Withdrawal amount must be at least ₹100.');
-    }
-
-    return this.prisma.$transaction(async (tx) => {
-      const wallet = await tx.customerWallet.findUnique({ where: { customerId } });
-      if (!wallet) throw new NotFoundException('Wallet not found');
-      if (wallet.balance < amount) {
-        throw new BadRequestException(`Insufficient wallet balance (available ₹${wallet.balance}).`);
+  /**
+   * Pays an eligible booking using isolated CoBuddy Credits buckets.
+   * - Test credits can ONLY pay test/non-production bookings.
+   * - Never mixes sandbox credits with live money.
+   * - Atomic conditional update prevents double-spend / negative balances.
+   */
+  async payBookingWithCredits(
+    customerId: string,
+    bookingId: string,
+    requestedBucket?: 'paid' | 'promo' | 'test',
+  ) {
+    const isProd = process.env.NODE_ENV === 'production';
+    const result = await this.prisma.$transaction(async (tx) => {
+      const booking = await tx.customerBooking.findFirst({
+        where: { id: bookingId, customerId },
+      });
+      if (!booking) throw new NotFoundException('Booking not found');
+      if (booking.paymentStatus === 'completed' || Number((booking as any).creditPaidAmount ?? 0) > 0) {
+        throw new BadRequestException('Booking is already paid.');
+      }
+      if (booking.status !== 'accepted') {
+        throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
+      }
+      const amount = Math.round(Number(booking.totalAmount) * 100) / 100;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new BadRequestException('Booking amount must be greater than zero.');
       }
 
-      let payoutLabel = 'Registered Bank / UPI';
-      if (data?.methodId) {
-        const method = await tx.customerPaymentMethod.findFirst({
-          where: { id: data.methodId, customerId, isVerified: true },
-        });
-        if (!method) {
-          throw new NotFoundException('Selected verified withdrawal method not found.');
-        }
-        payoutLabel = `${method.title}${method.sub ? ` (${method.sub})` : ''}`;
-      } else {
-        const defaultMethod = await tx.customerPaymentMethod.findFirst({
-          where: { customerId, isVerified: true, type: { in: ['bank_account', 'upi'] } },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (!defaultMethod) {
-          throw new BadRequestException('Please add a bank account or UPI ID before withdrawing.');
-        }
-        payoutLabel = `${defaultMethod.title}${defaultMethod.sub ? ` (${defaultMethod.sub})` : ''}`;
+      const wallet = await tx.customerWallet.findUnique({ where: { customerId } });
+      if (!wallet) throw new NotFoundException('Credits wallet not found');
+
+      const bucket: 'paid' | 'promo' | 'test' = requestedBucket || (isProd ? 'paid' : 'test');
+      if (bucket === 'test' && isProd) {
+        throw new ForbiddenException('Test credits cannot be used in production.');
+      }
+      if (bucket === 'test' && booking.paymentMode === 'live') {
+        throw new ForbiddenException('Test credits cannot pay a live booking.');
+      }
+
+      const field =
+        bucket === 'promo' ? 'promoCredits' : bucket === 'test' ? 'testCredits' : 'paidCredits';
+      const bucketBalance = Number((wallet as any)[field] ?? 0);
+      if (bucketBalance < amount) {
+        throw new BadRequestException(
+          `Insufficient ${bucket} credits (available ₹${bucketBalance}, required ₹${amount}).`,
+        );
       }
 
       const debited = await tx.customerWallet.updateMany({
-        where: { customerId, balance: { gte: amount } },
-        data: { balance: { decrement: amount } },
+        where: {
+          customerId,
+          [field]: { gte: amount },
+          balance: { gte: amount },
+        } as any,
+        data: {
+          [field]: { decrement: amount },
+          balance: { decrement: amount },
+        } as any,
       });
       if (!debited.count) {
-        throw new BadRequestException('Insufficient wallet balance.');
+        throw new BadRequestException('Insufficient credits balance. Please retry.');
       }
 
-      const referenceId = `WD_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`;
-      const transaction = await tx.customerTransaction.create({
+      const refId = `CR_PAY_${bookingId.slice(-8)}_${Date.now()}`;
+      await tx.customerBooking.update({
+        where: { id: bookingId },
         data: {
-          customerId,
-          type: 'withdrawal',
-          amount,
-          description: `Withdrawal to ${payoutLabel}`,
-          paymentSource: payoutLabel,
-          referenceId,
-          status: 'completed',
-        },
+          status: 'confirmed',
+          paymentStatus: 'completed',
+          paymentMode: bucket === 'test' ? 'test' : 'live',
+          creditPaidAmount: amount,
+          creditPaidBucket: bucket,
+        } as any,
       });
 
-      const updatedWallet = await tx.customerWallet.findUnique({ where: { customerId } });
+      const txRecord = await tx.customerTransaction.create({
+        data: {
+          customerId,
+          bookingId,
+          type: 'session_payment',
+          amount,
+          description: `${bucket === 'test' ? '[TEST MODE] ' : ''}Booking paid with CoBuddy Credits (${bucket})`,
+          paymentSource: `CoBuddy Credits (${bucket})`,
+          referenceId: refId,
+          creditBucket: bucket,
+          isTestMode: bucket === 'test',
+          status: 'completed',
+        } as any,
+      });
+
+      const fresh = await tx.customerWallet.findUnique({ where: { customerId } });
       return {
         success: true,
-        message: `₹${amount.toLocaleString('en-IN')} withdrawn to ${payoutLabel}.`,
-        balance: updatedWallet?.balance ?? wallet.balance - amount,
-        transaction: this.buildTransactionResponse(transaction),
+        bookingId,
+        bucket,
+        amountPaid: amount,
+        isTestMode: bucket === 'test',
+        balance: fresh?.balance ?? 0,
+        referenceId: refId,
+        bookingSnapshot: {
+          id: booking.id,
+          bookingRef: booking.bookingRef,
+          customerId: booking.customerId,
+          companionId: booking.companionId,
+          companionName: booking.companionName,
+          activityName: booking.activityName,
+          venueName: booking.venueName,
+          venueAddress: booking.venueAddress,
+          venueArea: booking.venueArea,
+          venueCity: booking.venueCity,
+          date: booking.date,
+          durationHours: booking.durationHours,
+          totalAmount: booking.totalAmount,
+          platformFee: booking.platformFee,
+          baseTotal: booking.baseTotal,
+        },
+        transaction: this.buildTransactionResponse(txRecord),
       };
     });
+
+    // Best-effort S2S sync to Companion & Admin after atomic ledger commit
+    if (this.companionClient) {
+      const b = result.bookingSnapshot;
+      const startTime = b.date ? new Date(b.date) : new Date();
+      const durationMins = Math.max(30, Math.round(Number(b.durationHours || 1) * 60));
+      const endTime = new Date(startTime.getTime() + durationMins * 60 * 1000);
+      const adminPayload: Record<string, any> = {
+        bookingId: b.id,
+        bookingRef: b.bookingRef,
+        customerId: b.customerId,
+        companionId: b.companionId,
+        companionName: b.companionName || 'Companion',
+        cityName: b.venueCity || undefined,
+        activityName: b.activityName,
+        venueName: b.venueName,
+        venueAddress: b.venueAddress || undefined,
+        venueArea: b.venueArea || undefined,
+        venueCity: b.venueCity || undefined,
+        startTime: startTime.toISOString(),
+        endTime: endTime.toISOString(),
+        durationMins,
+        status: 'confirmed',
+        bookingAmount: b.totalAmount,
+        platformFeeAmount: b.platformFee,
+        companionNetAmount: b.baseTotal,
+        paymentStatus: 'completed',
+        eventTimestamp: new Date().toISOString(),
+        eventId: `credit_pay_${result.referenceId}`,
+        ...(result.isTestMode ? { cancelReason: '[TEST_MODE_NO_REAL_CHARGE]' } : {}),
+      };
+      void Promise.allSettled([
+        this.companionClient.syncBookingToAdmin?.(adminPayload),
+        this.companionClient.syncBookingPaymentStatus?.(b.id, 'paid'),
+      ]);
+    }
+
+    const { bookingSnapshot: _omit, referenceId: _ref, ...publicResponse } = result;
+    return publicResponse;
   }
   private buildTransactionResponse(tx: any) {
     return {
@@ -332,6 +407,8 @@ export class WalletService {
       description: tx.description,
       paymentSource: tx.paymentSource,
       referenceId: tx.referenceId,
+      creditBucket: tx.creditBucket ?? null,
+      isTestMode: Boolean(tx.isTestMode),
       status: tx.status,
       positive: ['add_money', 'refund', 'escrow_release'].includes(tx.type),
       createdAt: tx.createdAt,

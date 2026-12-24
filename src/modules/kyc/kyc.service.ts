@@ -3,6 +3,10 @@ import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
+import {
+  LivenessSessionService,
+  computeVerifiedAgeEligibility,
+} from './liveness-session.service';
 import { normalizeKycDocType, validateKycDocNumber } from '../../common/utils/field-validation.util';
 
 @Injectable()
@@ -12,6 +16,7 @@ export class KycService {
   constructor(
     private prisma: PrismaService,
     @Optional() private readonly cashfreeDigiLocker?: CashfreeDigiLockerService,
+    @Optional() private readonly livenessSessions?: LivenessSessionService,
   ) {}
 
   private isMissingDigilockerColumnError(err: any): boolean {
@@ -525,6 +530,117 @@ export class KycService {
     this.syncToAdmin(customerId).catch(() => {});
     return {
       message: 'Liveness evidence was stored. No automated assessment was performed; synced to Admin verification queue.',
+    };
+  }
+
+  createLivenessSession(customerId: string, consentAccepted: boolean) {
+    const svc = this.livenessSessions ?? new LivenessSessionService();
+    return svc.createSession(customerId, consentAccepted);
+  }
+
+  async verifyLivenessSelfie(
+    customerId: string,
+    sessionId: string,
+    nonce: string,
+    consentAccepted: boolean,
+    selfieUrl: string,
+  ) {
+    if (consentAccepted !== true) {
+      throw new BadRequestException(
+        'Explicit biometric capture consent is required.',
+      );
+    }
+    const svc = this.livenessSessions ?? new LivenessSessionService();
+    const session = svc.consumeSession(customerId, sessionId, nonce);
+
+    // Fetch DOB from verified KYC/Customer profile ONLY — never estimate age visually.
+    const customer = await this.prisma.customer
+      ?.findUnique?.({
+        where: { id: customerId },
+        select: { dob: true, kycStatus: true },
+      })
+      .catch(() => null);
+    const ageCheck = computeVerifiedAgeEligibility(
+      customer?.dob ?? null,
+    );
+
+    const kyc = await this.prisma.customerKyc.upsert({
+      where: { customerId },
+      create: { customerId, selfieUrl, status: 'pending', submittedAt: new Date() },
+      update: { selfieUrl },
+    });
+
+    const faceServiceUrl = process.env.FACE_MATCH_SERVICE_URL?.trim();
+    let livenessStatus: 'verified' | 'retake_required' | 'manual_review_required' =
+      'manual_review_required';
+    let isLive: boolean | null = null;
+    let message =
+      'Selfie received and bound to this verification session. No automated anti-spoofing provider is configured, so it is queued for manual review.';
+    let provider = 'manual_review';
+
+    if (faceServiceUrl) {
+      try {
+        const apiKey = process.env.FACE_MATCH_API_KEY?.trim();
+        const res = await fetch(`${faceServiceUrl.replace(/\/+$/, '')}/v1/liveness-and-enroll`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            imageUrl: selfieUrl,
+            nonceBound: true,
+            livenessThreshold: Number(process.env.FACE_LIVENESS_THRESHOLD) || 0.75,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (res.ok) {
+          const data: any = await res.json();
+          provider = process.env.LIVENESS_PROVIDER?.trim() || 'face_service';
+          const score =
+            typeof data?.livenessScore === 'number' ? data.livenessScore : null;
+          const threshold = Number(process.env.FACE_LIVENESS_THRESHOLD) || 0.75;
+          if (data?.singleFace === false) {
+            livenessStatus = 'retake_required';
+            isLive = false;
+            message = 'Please ensure exactly one face is clearly visible in the frame.';
+          } else if (data?.isLive === false || (score !== null && score < threshold)) {
+            livenessStatus = 'retake_required';
+            isLive = false;
+            message = 'Anti-spoofing check failed. Retake in good light without a screen or printed photo.';
+          } else if (data?.isLive === true && data?.singleFace === true && !session.isSandbox) {
+            livenessStatus = 'verified';
+            isLive = true;
+            message = 'Live selfie verified by anti-spoofing provider.';
+          } else {
+            livenessStatus = 'manual_review_required';
+            isLive = data?.isLive === true ? true : null;
+            message = session.isSandbox
+              ? 'Sandbox liveness check completed (not valid for production approval). Queued for review.'
+              : 'Liveness result requires manual review.';
+          }
+        }
+      } catch {
+        this.logger.warn('Customer liveness provider request failed; queued for manual review.');
+      }
+    }
+
+    const adminSynced = await this.syncToAdmin(customerId).catch(() => false);
+    return {
+      success: true,
+      sessionId: session.sessionId,
+      selfieReceived: true,
+      status: livenessStatus,
+      isLive,
+      isSandbox: session.isSandbox,
+      sandboxResultOnly: session.isSandbox,
+      kycApproved: false,
+      provider,
+      challengesIssued: session.challenges,
+      ageCheck,
+      adminSynced,
+      kycStatus: kyc.status,
+      message,
     };
   }
 
