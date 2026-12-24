@@ -69,3 +69,29 @@ export class StartDigiLockerDto {
   @IsIn(['AADHAAR', 'PAN', 'DL', 'DRIVING_LICENCE', 'DRIVING_LICENSE'])
   documentType?: 'AADHAAR' | 'PAN' | 'DL' | 'DRIVING_LICENCE' | 'DRIVING_LICENSE';
 }
+
+export class CreateLivenessSessionDto {
+  @ApiProperty({ example: true, description: 'Explicit biometric capture consent.' })
+  @Transform(strictBooleanTransform)
+  @IsBoolean()
+  consentAccepted: boolean;
+}
+
+export class VerifyLivenessDto {
+  @ApiProperty({ description: 'Server-issued liveness session ID.' })
+  @Transform(trimStringTransform)
+  @IsString()
+  @IsNotEmpty()
+  sessionId: string;
+
+  @ApiProperty({ description: 'Single-use server-issued nonce bound to this session.' })
+  @Transform(trimStringTransform)
+  @IsString()
+  @IsNotEmpty()
+  nonce: string;
+
+  @ApiProperty({ example: true, description: 'Explicit biometric capture consent.' })
+  @Transform(strictBooleanTransform)
+  @IsBoolean()
+  consentAccepted: boolean;
+}

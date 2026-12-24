@@ -294,7 +294,7 @@ ADMIN_API_URL=http://localhost:4400
 COMPANION_API_URL=http://localhost:4401
 
 # Payment Gateway (Razorpay)
-RAZORPAY_KEY_ID=rzp_test_placeholder
+RAZORPAY_KEY_ID=<your_razorpay_test_key_id>
 RAZORPAY_KEY_SECRET=rzp_secret_placeholder
 RAZORPAY_WEBHOOK_SECRET=webhook_secret_placeholder
 ```
@@ -428,3 +428,46 @@ npm run lint
 * **Schema Isolation (`prisma/migrations/20261224195500_razorpay_test_mode_isolation`, `prisma.service.ts`)**: Additive `IF NOT EXISTS` columns (`CustomerBooking.paymentMode`, `CustomerTransaction.isTestMode`, `CustomerRazorpayOrder.{isTestMode,paymentMethod,failureReason,refundId}`) and indexes keeping test transactions isolated from live balances/payouts.
 * **Bypass Removal & Checkout Polish (`payment.service.ts`, `payment.dto.ts`, `system.controller.ts`)**: Direct bypasses disabled (`403 Forbidden`), strict 64-char hex HMAC + Razorpay Capture API verification, UTF-8 + responsive `<meta charset="utf-8">` hosted checkout HTML with `TEST MODE – NO REAL CHARGE`, **UPI / Card / Net Banking** options, QR demo notice, signed `mark-failed` endpoint, and idempotent Companion/Admin sync.
 * **Verification**: Payment Jest **2/2 suites (26/26 tests) PASS**, CI build + `npm audit --omit=dev --audit-level=high` **PASS**.
+
+---
+
+## 19. December 24, 2026 (Local / Unpushed) — Google Maps Demo Proxy, Quota Guard & Booking-Scoped Live Location
+
+* **Maps Proxy (`src/modules/maps/`)**: Authenticated server-side proxy for **Places API (New)**, **Geocoding API v4** (not legacy v3), and **Routes API v2** (`computeRoutes` + polyline decoder). Enforces `GOOGLE_MAPS_MODE` (blocks demo credentials in production), daily quota cap (`GOOGLE_MAPS_DEMO_DAILY_LIMIT=80`, HTTP `429 quotaExhausted` hard-stop), TTL caching (`places` 10m, `geocode` 24h, `routes` 5m), and zero coordinate logging.
+* **Booking-Scoped Socket.IO (`chat.gateway.ts`, `internal-chat.controller.ts`, `booking.service.ts`)**: Added `join_booking_location` / `leave_booking_location` (verifies booking membership + active status), S2S `POST /api/v1/internal/chat/location-relay`, and `notifyAdminLocationStop` on `cancelBooking()`.
+* **Verification**: Jest **3/3 suites (9/9 tests) PASS**, `nest build` **exit 0**, live `MapsService` demo smoke **PASS** (`Places=1`, `Geocode v4=Delhi`, `Routes v2=4.7 km / 13 min / 77 pts`, `cached=true`, zero billing). Kept **local / unpushed**.
+
+
+---
+
+## 20. December 24, 2026 (Local / Unpushed) — Booking-Only CoBuddy Credits & Explicit Refund Methods
+
+* **Schema & Additive Migration (`prisma/schema.prisma`, `prisma/migrations/20261224221500_customer_credits_and_refund_methods`, `prisma.service.ts`)**: Added `CustomerWallet.{paidCredits, promoCredits, testCredits}`, `CustomerTransaction.creditBucket`, and `CustomerBooking.{creditPaidAmount, creditPaidBucket, refundMethod, refundStatus, refundAmount, refundId, refundConsentAt}` with `IF NOT EXISTS` guards.
+* **Server-Side Withdrawal Disablement (`wallet.service.ts`, `wallet.controller.ts`, `system.controller.ts`)**: Customer `withdrawMoney`, `addBankAccount`, and `addPaymentMethod('bank_account')` unconditionally throw `403 Forbidden` in every environment (even when simulated payments are enabled); `getWithdrawalMethods()` returns `[]`. Added atomic `POST /api/v1/wallet/pay-booking` with strict `test`/`live` bucket isolation, `accepted`-status check, and downstream Companion/Admin payment sync (`[TEST_MODE_NO_REAL_CHARGE]` marker for test credits).
+* **Refund Quote & Cancellation Flow (`booking.controller.ts`, `booking.service.ts`, `booking.dto.ts`)**: Added `GET /api/v1/bookings/:id/refund-quote` and upgraded `PATCH /api/v1/bookings/:id/cancel` with duplicate-refund guard, **Original Payment Method** default (Razorpay Refund API, stays `processing` until webhook unless API returns `processed`), optional **Instant CoBuddy Credits** (explicit `refundCreditConsent: true` required; production live blocked without `ALLOW_LIVE_CREDIT_REFUNDS='true'`; non-prod isolated in `testCredits`), and exact-bucket refund return for credit-paid bookings.
+* **Top-Up & Refund Webhooks (`payment.service.ts`)**: Separated top-up credits into `testCredits` vs `paidCredits` (live top-ups gated by `ALLOW_LIVE_CREDIT_REFUNDS='true'`). Added idempotent `refund.processed` and `refund.failed` handlers (never reverts `completed` to `failed`, decrements `pendingRefunds` once).
+* **Verification**: `prisma generate` exit `0`; wallet Jest **1/1 suite (15/15 tests) PASS** (+ booking/payment **7/7 suites, 68/68** = **8/8 suites, 83/83 tests**); `nest build` exit `0`. Kept **local / unpushed**; Companion Earnings withdrawal untouched.
+
+
+---
+
+## 21. December 24, 2026 (Local / Unpushed) — Refund Pending/Retry, Razorpay Tip Orders & Chat Auto-Filter
+
+* **Refund Pending & Idempotent Retry (`booking.service.ts`, `booking.controller.ts`)**: When Razorpay refund API fails or is unconfigured on `original_payment` cancellation, booking is now cancelled honestly (`status: 'cancelled'`, `paymentStatus: 'completed'`, `refundStatus: 'pending_retry'`, `refundId: null`, pending txn + `pendingRefunds` increment) instead of staying active. Added `POST /api/v1/bookings/:id/retry-refund` with atomic claim guard to retry safely without duplicate refunds.
+* **Verified Razorpay Tip Payments (`payment.service.ts`, `payment.controller.ts`)**: Added `POST /api/v1/payments/tip/create-order` and `POST /api/v1/payments/tip/verify` (isolated via `TIP:<sessionId>` prefix — cannot be verified as a booking or wallet order), incrementing `CustomerSession.tipAmount`, recording `type: 'tip'` txn, and syncing `companionClient.creditTip()`.
+* **Automatic Chat Safety Filter (`src/modules/chat/chat-filter.util.ts`, `chat.service.ts`)**: Masks Indian phone numbers, emails, and `wa.me`/`t.me` handles; blocks `upi://pay`, shortened phishing URLs, and violent/extortion threat phrases with `400 BadRequestException` (logs non-PII reason codes only).
+* **Verification**: Jest **12/12 suites (96/96 tests) PASS** (`booking`, `payment`, `wallet`, `chat`); `nest build` exit `0`. Kept **local / unpushed**.
+
+
+---
+
+## 22. December 24, 2026 (Local / Unpushed) — Server-Bound Active Liveness Nonce, Consent & Verified-ID Age Check
+
+* **Liveness Sessions (`src/modules/kyc/liveness-session.service.ts`, `kyc.controller.ts`, `kyc.service.ts`, `dto/kyc.dto.ts`)**: Added `POST /api/v1/kyc/liveness/session` (requires `consentAccepted: true`, CSPRNG single-use nonce, 5-min expiry, randomized 5-step sequence starting with `look_straight` and ending with `hold_center`) and `POST /api/v1/kyc/liveness/verify` (atomic single-use nonce consumption, cross-user/replay/expiry rejection, ignores client pass flags, calls `FACE_MATCH_SERVICE_URL` when configured, separates sandbox results, computes 18+ eligibility strictly from verified ID DOB).
+* **Verification**: Jest **4/4 KYC suites (17/17 tests) PASS**; `nest build` exit `0`; secret scan **0 hits**. Kept **local / unpushed**.
+
+### Authoritative Session Extension Lifecycle & Cross-App Timer Sync
+
+- **Root Cause Fixed (Local, Pending Push/Release)**: Removed direct unverified `extendSession` bypasses and immediate local timer increments on both mobile apps. Fixed Customer `sessionClock.ts` double-counting `extensionMinutes` when `endsAt` is present.
+- **Approval + Payment-Gated Flow**: Customer requests quote (`POST /sessions/:id/extensions/quote`) → creates `PENDING` extension (`POST /sessions/:id/extensions`, timer unchanged) → Companion receives real-time `session:extension_requested` modal/notification with **Accept / Decline** + expiry countdown → Customer pays via verified **Razorpay Checkout** (`EXT:<extId>`) or isolated **CoBuddy Credits** bucket → Only upon verified settlement does one authoritative server `endsAt` timestamp update and broadcast (`session:updated` + `serverTime`) to Customer, Companion, and Admin (`EXTENDED` with updated `endTime`, `durationMins`, and amounts).
+- **Clock-Skew Sync & Recovery**: Both apps compute remaining time from `endsAt` + `serverTime` offset, recover open requests on `AppState` resume/reconnect/polling, and auto-expire open requests when a session ends or cancels.

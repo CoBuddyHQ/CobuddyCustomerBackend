@@ -186,6 +186,22 @@ export class CancelBookingDto {
   @IsString()
   @IsOptional()
   reason?: string;
+
+  @ApiPropertyOptional({
+    enum: ['original_payment', 'cobuddy_credits'],
+    default: 'original_payment',
+    description: 'Refund destination for eligible paid bookings. Defaults to original_payment.',
+  })
+  @IsOptional()
+  @IsIn(['original_payment', 'cobuddy_credits'])
+  refundMethod?: 'original_payment' | 'cobuddy_credits';
+
+  @ApiPropertyOptional({
+    description: 'Explicit customer consent required when choosing booking-only CoBuddy Credits refund.',
+  })
+  @IsOptional()
+  @IsBoolean()
+  refundCreditConsent?: boolean;
 }
 
 export class DisputeBookingDto {

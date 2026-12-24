@@ -403,4 +403,114 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
       this.server.to(room).emit('incoming_call', signal);
     }
   }
+
+  // ── Booking-Scoped Live Location Rooms (Strict Membership + Active Status) ─
+  @SubscribeMessage('join_booking_location')
+  async handleJoinBookingLocation(
+    @MessageBody() data: { bookingId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const user = client.data?.user;
+    if (!user) throw new WsException('Unauthorized');
+    const bookingId = String(data?.bookingId || '').trim();
+    if (!bookingId || bookingId.length > 100) {
+      throw new WsException('bookingId is required');
+    }
+    const booking = await this.prisma.customerBooking.findUnique({
+      where: { id: bookingId },
+      select: { id: true, customerId: true, companionId: true, status: true },
+    });
+    if (!booking) throw new WsException('Booking not found');
+    const isAllowedRole =
+      (user.role === 'customer' && booking.customerId === user.id) ||
+      (user.role === 'companion' && booking.companionId === user.id) ||
+      user.role === 'staff';
+    if (!isAllowedRole) {
+      throw new WsException('Forbidden: You are not authorized for this booking location');
+    }
+    const activeStatuses = ['confirmed', 'upcoming', 'arriving', 'checked_in', 'active', 'in_progress', 'extending', 'extended'];
+    if (!activeStatuses.includes(String(booking.status || '').toLowerCase())) {
+      throw new WsException('Live location sharing is closed for this booking');
+    }
+    const room = `booking_loc_${bookingId}`;
+    void client.join(room);
+    return { event: 'joined_booking_location', bookingId, room };
+  }
+
+  @SubscribeMessage('leave_booking_location')
+  handleLeaveBookingLocation(
+    @MessageBody() data: { bookingId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const bookingId = String(data?.bookingId || '').trim();
+    if (bookingId) {
+      void client.leave(`booking_loc_${bookingId}`);
+    }
+    return { event: 'left_booking_location', bookingId };
+  }
+
+  public emitBookingLocationUpdate(
+    bookingId: string,
+    payload: {
+      bookingId: string;
+      userType: 'COMPANION' | 'CUSTOMER';
+      latitude: number;
+      longitude: number;
+      accuracy?: number | null;
+      heading?: number | null;
+      timestamp: string;
+      isStale?: boolean;
+    },
+  ) {
+    if (!this.server || !bookingId) return;
+    this.server.to(`booking_loc_${bookingId}`).emit('booking_location_updated', payload);
+  }
+
+  public emitBookingLocationStopped(bookingId: string, reason = 'stopped') {
+    if (!this.server || !bookingId) return;
+    this.server.to(`booking_loc_${bookingId}`).emit('booking_location_stopped', {
+      bookingId,
+      active: false,
+      reason,
+      stoppedAt: new Date().toISOString(),
+    });
+  }
+
+  public emitSessionExtensionUpdated(
+    bookingId: string,
+    customerId: string | null | undefined,
+    payload: Record<string, any>,
+  ) {
+    if (!this.server) return;
+    const enriched = {
+      ...payload,
+      bookingId,
+      serverTime: payload.serverTime || new Date().toISOString(),
+    };
+    if (customerId) {
+      this.server.to(`user_${customerId}`).emit('session:extension_updated', enriched);
+    }
+    if (bookingId) {
+      this.server.to(`booking_loc_${bookingId}`).emit('session:extension_updated', enriched);
+    }
+  }
+
+  public emitSessionUpdated(
+    bookingId: string,
+    customerId: string | null | undefined,
+    payload: Record<string, any>,
+  ) {
+    if (!this.server) return;
+    const enriched = {
+      ...payload,
+      bookingId,
+      serverTime: payload.serverTime || new Date().toISOString(),
+    };
+    if (customerId) {
+      this.server.to(`user_${customerId}`).emit('session:updated', enriched);
+    }
+    if (bookingId) {
+      this.server.to(`booking_loc_${bookingId}`).emit('session:updated', enriched);
+    }
+  }
 }

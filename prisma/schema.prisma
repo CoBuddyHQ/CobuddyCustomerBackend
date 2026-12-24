@@ -201,6 +201,13 @@ model CustomerBooking {
   declineReason        String?
   paymentStatus        CustomerPaymentStatus   @default(pending)
   paymentMode          String?
+  creditPaidAmount     Float                   @default(0)
+  creditPaidBucket     String? // "paid" | "promo" | "test"
+  refundMethod         String? // "original_payment" | "cobuddy_credits"
+  refundStatus         String? // "none" | "pending" | "processing" | "completed" | "failed"
+  refundAmount         Float                   @default(0)
+  refundId             String?
+  refundConsentAt      DateTime?
   requestedAt          DateTime                @default(now())
   acceptedAt           DateTime?
   cancelledAt          DateTime?
@@ -212,6 +219,7 @@ model CustomerBooking {
   payments             CustomerRazorpayOrder[]
   reviews              CustomerReview[]
   sessions             CustomerSession[]
+  sessionExtensions    CustomerSessionExtension[]
   transactions         CustomerTransaction[]
 
   @@index([customerId])
@@ -231,14 +239,17 @@ model CustomerSession {
   passCode         String?
   checkInTime      DateTime?
   checkOutTime     DateTime?
+  endsAt           DateTime?
   totalMinutes     Int?
-  extensionMinutes Int                      @default(0)
+  extensionMinutes Int                        @default(0)
+  version          Int                        @default(0)
   tipAmount        Float?
-  createdAt        DateTime                 @default(now())
-  updatedAt        DateTime                 @updatedAt
+  createdAt        DateTime                   @default(now())
+  updatedAt        DateTime                   @updatedAt
   feedback         CustomerSessionFeedback?
-  booking          CustomerBooking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
-  customer         Customer                 @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  extensions       CustomerSessionExtension[]
+  booking          CustomerBooking            @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  customer         Customer                   @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@unique([bookingId, customerId])
   @@index([customerId])
@@ -248,10 +259,57 @@ model CustomerSession {
   @@map("customer_sessions")
 }
 
+model CustomerSessionExtension {
+  id                String          @id @default(uuid())
+  sessionId         String
+  bookingId         String
+  customerId        String
+  companionId       String
+  extraMinutes      Int
+  hourlyRate        Float
+  priceAmount       Float
+  platformFee       Float           @default(0)
+  taxAmount         Float           @default(0)
+  totalPayable      Float
+  companionEarning  Float
+  currency          String          @default("INR")
+  status            String          @default("PENDING")
+  currentEndTime    DateTime
+  proposedEndTime   DateTime
+  idempotencyKey    String?         @unique
+  paymentMethod     String?
+  orderId           String?
+  paymentId         String?
+  creditBucket      String?
+  isTestMode        Boolean         @default(true)
+  declineReason     String?
+  expiresAt         DateTime
+  respondedAt       DateTime?
+  settledAt         DateTime?
+  companionSyncedAt DateTime?
+  adminSyncedAt     DateTime?
+  version           Int             @default(1)
+  auditLog          Json            @default("[]")
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  session           CustomerSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  booking           CustomerBooking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status])
+  @@index([bookingId, status])
+  @@index([customerId, status])
+  @@index([companionId, status])
+  @@index([orderId])
+  @@map("customer_session_extensions")
+}
+
 model CustomerWallet {
   id             String   @id @default(uuid())
   customerId     String   @unique
   balance        Float    @default(0)
+  paidCredits    Float    @default(0)
+  promoCredits   Float    @default(0)
+  testCredits    Float    @default(0)
   pendingRefunds Float    @default(0)
   escrowHeld     Float    @default(0)
   currency       String   @default("INR")
@@ -271,6 +329,7 @@ model CustomerTransaction {
   description   String
   paymentSource String?
   referenceId   String?
+  creditBucket  String? // "paid" | "promo" | "test"
   isTestMode    Boolean                   @default(false)
   status        CustomerTransactionStatus @default(completed)
   createdAt     DateTime                  @default(now())

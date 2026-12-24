@@ -6,9 +6,12 @@ import {
   Logger,
   ServiceUnavailableException,
   Optional,
+  Inject,
+  forwardRef,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
+import { SessionExtensionService } from '../session/session-extension.service';
 import type { CustomerRazorpayOrder, Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import Razorpay from 'razorpay';
@@ -72,6 +75,9 @@ export class PaymentService {
   constructor(
     private prisma: PrismaService,
     @Optional() private readonly companionClient?: CompanionClientService,
+    @Optional()
+    @Inject(forwardRef(() => SessionExtensionService))
+    private readonly sessionExtensionService?: SessionExtensionService,
   ) {}
 
   private getGatewayMode(): {
@@ -326,8 +332,29 @@ export class PaymentService {
         !(process.env.RAZORPAY_KEY_ID || '').trim().startsWith('rzp_live_'),
     );
 
+    const tipMatch = /^TIP:([^:\s]+)/.exec(String(order.description || ''));
+    const tipSessionId = tipMatch ? tipMatch[1] : null;
+    const isTipOrder = Boolean(tipSessionId);
+    const extMatch = /^EXT:([^:\s]+)/.exec(String(order.description || ''));
+    const extId = extMatch ? extMatch[1] : null;
+    const isExtOrder = Boolean(extId);
+
     let bookingPaymentLinked = true;
-    if (order.bookingId) {
+    if (isExtOrder && extId && this.sessionExtensionService) {
+      await this.sessionExtensionService.settlePaidExtensionInTx(
+        tx,
+        extId,
+        order.customerId,
+        order.orderId,
+        paymentId,
+        paymentMethod,
+      );
+    } else if (isTipOrder && tipSessionId) {
+      await tx.customerSession?.updateMany?.({
+        where: { id: tipSessionId, customerId: order.customerId },
+        data: { tipAmount: { increment: order.amount } },
+      });
+    } else if (order.bookingId) {
       // Never reopen a cancelled/completed booking on delayed capture.
       const linked = await tx.customerBooking.updateMany({
         where: {
@@ -345,13 +372,17 @@ export class PaymentService {
       });
       bookingPaymentLinked = linked.count === 1;
     } else {
+      const creditField = isTestOrder ? 'testCredits' : 'paidCredits';
       await tx.customerWallet.update({
         where: { customerId: order.customerId },
-        data: { balance: { increment: order.amount } },
+        data: {
+          balance: { increment: order.amount },
+          [creditField]: { increment: order.amount },
+        } as any,
       });
     }
 
-    const txType = order.bookingId ? 'session_payment' : 'add_money';
+    const txType = isTipOrder ? 'tip' : order.bookingId ? 'session_payment' : 'add_money';
     const existingTx = await tx.customerTransaction
       .findFirst?.({
         where: { referenceId: paymentId, type: txType },
@@ -366,18 +397,27 @@ export class PaymentService {
           bookingId: order.bookingId,
           type: txType,
           amount: order.amount,
-          description: order.bookingId
+          description: isExtOrder
             ? isTestOrder
-              ? '[TEST MODE] Captured session payment (no real charge)'
-              : 'Captured session payment'
-            : isTestOrder
-              ? '[TEST MODE] Wallet top-up (no real charge)'
-              : 'Wallet top-up',
+              ? '[TEST MODE] Session extension payment (no real charge)'
+              : 'Captured session extension payment'
+            : isTipOrder
+            ? isTestOrder
+              ? '[TEST MODE] Gratuity tip (no real charge)'
+              : 'Gratuity tip for companion'
+            : order.bookingId
+              ? isTestOrder
+                ? '[TEST MODE] Captured session payment (no real charge)'
+                : 'Captured session payment'
+              : isTestOrder
+                ? '[TEST MODE] CoBuddy Credits top-up (no real charge)'
+                : 'CoBuddy Credits top-up',
           paymentSource: isTestOrder ? 'Razorpay (Test Mode)' : 'Razorpay',
           referenceId: paymentId,
+          creditBucket: isExtOrder || isTipOrder || order.bookingId ? null : isTestOrder ? 'test' : 'paid',
           isTestMode: isTestOrder,
-          status: bookingPaymentLinked ? 'completed' : 'pending',
-        },
+          status: isExtOrder || isTipOrder ? 'completed' : bookingPaymentLinked ? 'completed' : 'pending',
+        } as any,
       });
     }
     return true;
@@ -634,6 +674,16 @@ export class PaymentService {
         'Unauthorized: order does not belong to this customer',
       );
     }
+    if (String(order.description || '').startsWith('TIP:')) {
+      throw new BadRequestException(
+        'A tip order cannot be used on this endpoint.',
+      );
+    }
+    if (String(order.description || '').startsWith('EXT:')) {
+      throw new BadRequestException(
+        'A session extension order cannot be used on this endpoint.',
+      );
+    }
     if (!order.bookingId) {
       throw new BadRequestException(
         'A wallet top-up cannot be verified as a booking payment.',
@@ -790,6 +840,10 @@ export class PaymentService {
         where: { orderId, customerId, status: 'created' },
         data: { status: 'failed', failureReason: sanitizedReason },
       });
+      const extMatch = /^EXT:([^:\s]+)/.exec(String((order as any).description || ''));
+      if (extMatch?.[1] && this.sessionExtensionService) {
+        await this.sessionExtensionService.markExtensionPaymentFailed(extMatch[1], sanitizedReason).catch(() => {});
+      }
     }
     return {
       orderId: order.orderId,
@@ -975,7 +1029,7 @@ openCheckout();
     const customerId = this.verifyCheckoutSessionToken(orderId, token);
     const order = await this.prisma.customerRazorpayOrder.findFirst({
       where: { orderId, customerId },
-      select: { orderId: true, bookingId: true },
+      select: { orderId: true, bookingId: true, description: true },
     });
     if (!order) {
       throw new NotFoundException('Payment order not found.');
@@ -985,10 +1039,329 @@ openCheckout();
       razorpay_order_id:
         body.razorpay_order_id || body.razorpayOrderId || orderId,
     };
+    if (String(order.description || '').startsWith('EXT:')) {
+      return this.verifyExtensionPayment(customerId, normalizedBody);
+    }
+    if (String(order.description || '').startsWith('TIP:')) {
+      return this.verifyTipPayment(customerId, normalizedBody);
+    }
     if (order.bookingId) {
       return this.verifyPayment(customerId, normalizedBody);
     }
     return this.verifyWalletTopup(customerId, normalizedBody);
+  }
+
+  async createTipOrder(customerId: string, sessionId: string, amount: number) {
+    const tipAmount = Math.round(Number(amount) * 100) / 100;
+    if (
+      !Number.isFinite(tipAmount) ||
+      tipAmount < 1 ||
+      tipAmount > 10000 ||
+      Math.round(tipAmount * 100) !== tipAmount * 100
+    ) {
+      throw new BadRequestException(
+        'Tip amount must be between ₹1 and ₹10,000, with at most two decimal places.',
+      );
+    }
+
+    const session = await this.prisma.customerSession.findFirst({
+      where: {
+        OR: [{ id: sessionId }, { bookingId: sessionId }],
+        customerId,
+        status: { in: ['checked_in', 'active', 'extending', 'completed'] },
+      },
+      include: { booking: true },
+    });
+    if (!session) {
+      throw new NotFoundException('Session not found for tipping.');
+    }
+
+    const { keyId, isTestMode, mode } = this.getGatewayMode();
+    const amountInPaise = Math.round(tipAmount * 100);
+    const receipt = `tip_${crypto.randomUUID().replace(/-/g, '').slice(0, 30)}`;
+
+    let rzpOrder: ProviderOrder;
+    try {
+      rzpOrder = await createProviderOrder(
+        (params) => this.getRazorpayClient().orders.create(params),
+        {
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            customerId,
+            sessionId: session.id,
+            bookingId: session.bookingId || '',
+            purpose: 'session_tip',
+            paymentMode: mode.toUpperCase(),
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof ServiceUnavailableException) throw err;
+      throw new ServiceUnavailableException(
+        'Tip payment gateway is unavailable. No tip order was created.',
+      );
+    }
+
+    await this.prisma.customerRazorpayOrder.create({
+      data: {
+        customerId,
+        bookingId: session.bookingId || null,
+        orderId: rzpOrder.id,
+        amount: tipAmount,
+        currency: 'INR',
+        receipt,
+        status: 'created',
+        isTestMode,
+        description: `TIP:${session.id} Gratuity tip for ${session.booking?.companionName || 'Companion'}`,
+      },
+    });
+
+    const checkoutToken = this.createCheckoutSessionToken(
+      rzpOrder.id,
+      customerId,
+    );
+    return {
+      keyId,
+      orderId: rzpOrder.id,
+      amount: amountInPaise,
+      currency: 'INR',
+      sessionId: session.id,
+      isTestMode,
+      mode,
+      testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
+      checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
+    };
+  }
+
+  async verifyTipPayment(customerId: string, body: PaymentVerification) {
+    const razorpay_order_id = body.razorpay_order_id || body.razorpayOrderId;
+    const razorpay_payment_id =
+      body.razorpay_payment_id || body.razorpayPaymentId;
+    const razorpay_signature =
+      body.razorpay_signature || body.razorpaySignature;
+
+    if (
+      typeof razorpay_order_id !== 'string' ||
+      !razorpay_order_id ||
+      typeof razorpay_payment_id !== 'string' ||
+      !razorpay_payment_id ||
+      typeof razorpay_signature !== 'string' ||
+      !razorpay_signature
+    ) {
+      throw new BadRequestException(
+        'Missing required fields: razorpay_order_id, razorpay_payment_id, razorpay_signature',
+      );
+    }
+
+    this.rejectBypassPayload(razorpay_order_id, razorpay_signature);
+    this.assertPaymentSignature(
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    );
+
+    const order = await this.prisma.customerRazorpayOrder.findUnique({
+      where: { orderId: razorpay_order_id },
+    });
+    if (!order) throw new BadRequestException('Order not found');
+    if (order.customerId !== customerId) {
+      throw new BadRequestException(
+        'Unauthorized: order does not belong to this customer',
+      );
+    }
+    if (!String(order.description || '').startsWith('TIP:')) {
+      throw new BadRequestException('Order is not a gratuity tip order.');
+    }
+
+    if (order.status === 'paid') {
+      return {
+        message: 'Tip payment already verified',
+        paymentId: order.paymentId ?? razorpay_payment_id,
+        amount: order.amount,
+        duplicate: true,
+      };
+    }
+
+    const { method } = await this.confirmCapturedPayment(
+      order,
+      razorpay_payment_id,
+    );
+    const processed = await this.prisma.$transaction(async (tx) => {
+      return this.settleCapturedPayment(tx, order, razorpay_payment_id, method);
+    });
+
+    if (processed && order.bookingId && (this.companionClient as any)?.creditTip) {
+      void (this.companionClient as any)
+        .creditTip(order.bookingId, order.amount)
+        ?.catch(() => {});
+    }
+
+    return {
+      message: processed
+        ? 'Tip payment verified and recorded'
+        : 'Tip payment already verified',
+      amount: order.amount,
+      paymentId: razorpay_payment_id,
+      isTestMode: Boolean((order as any).isTestMode),
+      duplicate: !processed,
+    };
+  }
+
+  async createExtensionOrder(
+    customerId: string,
+    extId: string,
+    amount: number,
+    bookingId: string,
+    description: string,
+  ) {
+    const extAmount = Math.round(Number(amount) * 100) / 100;
+    if (!Number.isFinite(extAmount) || extAmount < 1 || extAmount > 100000) {
+      throw new BadRequestException('Extension payment amount is invalid.');
+    }
+    const { keyId, isTestMode, mode } = this.getGatewayMode();
+    const amountInPaise = Math.round(extAmount * 100);
+    const receipt = `ext_${crypto.randomUUID().replace(/-/g, '').slice(0, 30)}`;
+
+    let rzpOrder: ProviderOrder;
+    try {
+      rzpOrder = await createProviderOrder(
+        (params) => this.getRazorpayClient().orders.create(params),
+        {
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            customerId,
+            bookingId,
+            extensionId: extId,
+            purpose: 'session_extension',
+            paymentMode: mode.toUpperCase(),
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof ServiceUnavailableException) throw err;
+      this.logger.warn('Razorpay extension order creation failed.');
+      throw new ServiceUnavailableException(
+        'Payment gateway is unavailable. No session extension charge was created.',
+      );
+    }
+
+    await this.prisma.customerRazorpayOrder.create({
+      data: {
+        customerId,
+        bookingId,
+        orderId: rzpOrder.id,
+        amount: extAmount,
+        currency: 'INR',
+        receipt,
+        status: 'created',
+        isTestMode,
+        description,
+      },
+    });
+
+    const checkoutToken = this.createCheckoutSessionToken(
+      rzpOrder.id,
+      customerId,
+    );
+    return {
+      keyId,
+      orderId: rzpOrder.id,
+      amount: amountInPaise,
+      currency: 'INR',
+      extensionId: extId,
+      isTestMode,
+      mode,
+      testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
+      checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
+    };
+  }
+
+  async verifyExtensionPayment(customerId: string, body: PaymentVerification) {
+    const razorpay_order_id = body.razorpay_order_id || body.razorpayOrderId;
+    const razorpay_payment_id =
+      body.razorpay_payment_id || body.razorpayPaymentId;
+    const razorpay_signature =
+      body.razorpay_signature || body.razorpaySignature;
+
+    if (
+      typeof razorpay_order_id !== 'string' ||
+      !razorpay_order_id ||
+      typeof razorpay_payment_id !== 'string' ||
+      !razorpay_payment_id ||
+      typeof razorpay_signature !== 'string' ||
+      !razorpay_signature
+    ) {
+      throw new BadRequestException(
+        'Missing required fields: razorpay_order_id, razorpay_payment_id, razorpay_signature',
+      );
+    }
+
+    this.rejectBypassPayload(razorpay_order_id, razorpay_signature);
+    this.assertPaymentSignature(
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+    );
+
+    const order = await this.prisma.customerRazorpayOrder.findUnique({
+      where: { orderId: razorpay_order_id },
+    });
+    if (!order) throw new BadRequestException('Order not found');
+    if (order.customerId !== customerId) {
+      throw new BadRequestException(
+        'Unauthorized: order does not belong to this customer',
+      );
+    }
+    const extMatch = /^EXT:([^:\s]+)/.exec(String(order.description || ''));
+    if (!extMatch?.[1]) {
+      throw new BadRequestException('Order is not a session extension order.');
+    }
+    const extId = extMatch[1];
+
+    if (order.status === 'paid') {
+      if (order.paymentId !== razorpay_payment_id) {
+        throw new BadRequestException(
+          'This extension order was already paid with a different payment.',
+        );
+      }
+      return {
+        message: 'Extension payment already verified',
+        extensionId: extId,
+        paymentId: order.paymentId ?? razorpay_payment_id,
+        orderId: order.orderId,
+        amount: order.amount,
+        duplicate: true,
+      };
+    }
+
+    const { method } = await this.confirmCapturedPayment(
+      order,
+      razorpay_payment_id,
+    );
+    const processed = await this.prisma.$transaction(async (tx) => {
+      return this.settleCapturedPayment(tx, order, razorpay_payment_id, method);
+    });
+
+    if (processed && this.sessionExtensionService) {
+      await this.sessionExtensionService.syncPaidExtensionDownstream(extId).catch(() => {});
+    }
+
+    return {
+      message: processed
+        ? 'Session extension payment verified and applied'
+        : 'Extension payment already verified',
+      extensionId: extId,
+      paymentId: razorpay_payment_id,
+      orderId: order.orderId,
+      amount: order.amount,
+      isTestMode: Boolean((order as any).isTestMode),
+      testModeLabel: (order as any).isTestMode ? TEST_MODE_BANNER : null,
+      duplicate: !processed,
+    };
   }
 
   async addMoney(customerId: string, amount: number, description?: string) {
@@ -1005,6 +1378,11 @@ openCheckout();
     const amountInPaise = Math.round(amount * 100);
     const receipt = `wu_${crypto.randomUUID()}`;
     const { keyId, isTestMode, mode } = this.getGatewayMode();
+    if (!isTestMode && process.env.ALLOW_LIVE_CREDIT_REFUNDS !== 'true') {
+      throw new ServiceUnavailableException(
+        'Live stored-value credit top-ups require compliance approval. Only TEST/DEMO mode is currently enabled.',
+      );
+    }
 
     let rzpOrder: ProviderOrder;
     try {
@@ -1097,6 +1475,16 @@ openCheckout();
         'Unauthorized: order does not belong to this customer',
       );
     }
+    if (String(order.description || '').startsWith('TIP:')) {
+      throw new BadRequestException(
+        'A tip order cannot be used on this endpoint.',
+      );
+    }
+    if (String(order.description || '').startsWith('EXT:')) {
+      throw new BadRequestException(
+        'A session extension order cannot be used on this endpoint.',
+      );
+    }
     if (order.bookingId) {
       throw new BadRequestException(
         'A booking payment cannot be credited to a wallet.',
@@ -1170,7 +1558,18 @@ openCheckout();
 
     let payload: {
       event?: string;
-      payload?: { payment?: { entity?: CapturedPayment } };
+      payload?: {
+        payment?: { entity?: CapturedPayment };
+        refund?: {
+          entity?: {
+            id?: unknown;
+            payment_id?: unknown;
+            amount?: unknown;
+            status?: unknown;
+            notes?: { bookingId?: unknown };
+          };
+        };
+      };
     };
     try {
       payload = JSON.parse(rawBody.toString()) as typeof payload;
@@ -1224,16 +1623,21 @@ openCheckout();
         return this.settleCapturedPayment(tx, order, paymentId, method);
       });
       if (processed && order.bookingId) {
-        const bookingConfirmed = await this.bookingPaymentConfirmed(order);
-        if (bookingConfirmed) {
-          await this.syncConfirmedBookingDownstream(
-            order.bookingId,
-            paymentId,
-            Boolean(
-              (order as any).isTestMode ||
-                (process.env.RAZORPAY_KEY_ID || '').startsWith('rzp_test_'),
-            ),
-          );
+        const extMatch = /^EXT:([^:\s]+)/.exec(String(order.description || ''));
+        if (extMatch?.[1] && this.sessionExtensionService) {
+          await this.sessionExtensionService.syncPaidExtensionDownstream(extMatch[1]).catch(() => {});
+        } else {
+          const bookingConfirmed = await this.bookingPaymentConfirmed(order);
+          if (bookingConfirmed) {
+            await this.syncConfirmedBookingDownstream(
+              order.bookingId,
+              paymentId,
+              Boolean(
+                (order as any).isTestMode ||
+                  (process.env.RAZORPAY_KEY_ID || '').startsWith('rzp_test_'),
+              ),
+            );
+          }
         }
       }
       return { received: true, event: payload.event, processed };
@@ -1247,15 +1651,135 @@ openCheckout();
           .filter((x) => typeof x === 'string' && x.trim())
           .join(': ')
           .slice(0, 250);
-        await this.prisma.customerRazorpayOrder.updateMany?.({
+        const updatedFailed = await this.prisma.customerRazorpayOrder.updateMany?.({
           where: { orderId, status: 'created' },
           data: {
             status: 'failed',
             failureReason: reason || 'Payment failed at Razorpay',
           },
         });
+        if (updatedFailed?.count && this.sessionExtensionService) {
+          const failedOrder = await this.prisma.customerRazorpayOrder.findUnique?.({
+            where: { orderId },
+            select: { description: true },
+          });
+          const extMatch = /^EXT:([^:\s]+)/.exec(String(failedOrder?.description || ''));
+          if (extMatch?.[1]) {
+            await this.sessionExtensionService
+              .markExtensionPaymentFailed(extMatch[1], reason || 'Payment failed at Razorpay')
+              .catch(() => {});
+          }
+        }
       }
       return { received: true, event: payload.event };
+    }
+
+    if (
+      payload.event === 'refund.processed' ||
+      payload.event === 'refund.failed'
+    ) {
+      const refundEntity = payload.payload?.refund?.entity;
+      const refundId =
+        typeof refundEntity?.id === 'string' ? refundEntity.id : '';
+      if (!refundId) {
+        throw new BadRequestException(
+          'Refund webhook is missing its refund identifier.',
+        );
+      }
+      const bookingIdFromNotes =
+        typeof refundEntity?.notes?.bookingId === 'string'
+          ? refundEntity.notes.bookingId
+          : null;
+      const isProcessed = payload.event === 'refund.processed';
+
+      const result = await this.prisma.$transaction(async (tx) => {
+        const txRecord = await tx.customerTransaction.findFirst?.({
+          where: { referenceId: refundId, type: 'refund' },
+        });
+        const targetBookingId = txRecord?.bookingId || bookingIdFromNotes;
+        if (!txRecord && !targetBookingId) {
+          return { processed: false, duplicate: false };
+        }
+
+        if (isProcessed) {
+          const updatedTx = txRecord
+            ? await tx.customerTransaction.updateMany?.({
+                where: { id: txRecord.id, status: { not: 'completed' } },
+                data: { status: 'completed' },
+              })
+            : { count: 0 };
+          const transitionedFromPending =
+            txRecord?.status === 'pending' && Boolean(updatedTx?.count);
+          if (targetBookingId) {
+            await tx.customerBooking.updateMany?.({
+              where: { id: targetBookingId },
+              data: {
+                refundStatus: 'completed',
+                paymentStatus: 'refunded',
+                refundId,
+              } as any,
+            });
+          }
+          if (transitionedFromPending && txRecord?.customerId) {
+            await tx.customerWallet.updateMany?.({
+              where: {
+                customerId: txRecord.customerId,
+                pendingRefunds: { gte: txRecord.amount },
+              },
+              data: { pendingRefunds: { decrement: txRecord.amount } },
+            });
+          }
+          if (targetBookingId && updatedTx?.count) {
+            void this.companionClient
+              ?.syncBookingPaymentStatus?.(targetBookingId, 'refunded')
+              ?.catch(() => {});
+          }
+          return {
+            processed: true,
+            duplicate: Boolean(txRecord && !updatedTx?.count),
+          };
+        }
+
+        // refund.failed — never overwrite a completed refund
+        const updatedTx = txRecord
+          ? await tx.customerTransaction.updateMany?.({
+              where: {
+                id: txRecord.id,
+                status: { notIn: ['completed', 'failed'] },
+              },
+              data: { status: 'failed' },
+            })
+          : { count: 0 };
+        const transitionedFromPending =
+          txRecord?.status === 'pending' && Boolean(updatedTx?.count);
+        if (targetBookingId) {
+          await tx.customerBooking.updateMany?.({
+            where: {
+              id: targetBookingId,
+              OR: [
+                { refundStatus: null },
+                { refundStatus: { not: 'completed' } },
+              ],
+            } as any,
+            data: { refundStatus: 'failed', refundId } as any,
+          });
+        }
+        if (transitionedFromPending && txRecord?.customerId) {
+          await tx.customerWallet.updateMany?.({
+            where: {
+              customerId: txRecord.customerId,
+              pendingRefunds: { gte: txRecord.amount },
+            },
+            data: { pendingRefunds: { decrement: txRecord.amount } },
+          });
+        }
+        return {
+          processed: true,
+          duplicate: Boolean(txRecord && !updatedTx?.count),
+        };
+      });
+
+      return { received: true, event: payload.event, ...result };
     }
 
     return { received: true, event: payload.event };

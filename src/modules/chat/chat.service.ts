@@ -14,6 +14,7 @@ import { CompanionClientService } from '../companion-client/companion-client.ser
 import { FcmService } from '../notifications/fcm.service';
 
 import { resolveConfiguredIceServers } from './call-ice.util';
+import { filterChatMessage } from './chat-filter.util';
 
 export interface ParticipantIdentity {
   role: 'customer' | 'companion' | 'staff';
@@ -451,11 +452,29 @@ export class ChatService {
     conversationId: string,
     payload: SendMessagePayload,
   ) {
-    const text = payload.text?.trim();
+    let text = payload.text?.trim();
     const attachmentUrl = payload.attachmentUrl?.trim();
 
     if (!text && !attachmentUrl) {
       throw new BadRequestException('Message must contain either text or an attachment.');
+    }
+
+    if (text) {
+      const filterResult = filterChatMessage(text);
+      if (!filterResult.allowed) {
+        this.logger.warn(
+          `[ChatFilter] Blocked message in conversation ${conversationId} (reasons=${filterResult.reasons.join(',')})`,
+        );
+        throw new BadRequestException(
+          filterResult.blockMessage || 'This message violates CoBuddy safety guidelines.',
+        );
+      }
+      if (filterResult.masked) {
+        this.logger.log(
+          `[ChatFilter] Masked sensitive content in conversation ${conversationId} (reasons=${filterResult.reasons.join(',')})`,
+        );
+        text = filterResult.sanitizedText;
+      }
     }
 
     // Validate attachment URL to prevent injection of malicious schemes

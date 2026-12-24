@@ -12,9 +12,22 @@ export class WalletController {
   constructor(private readonly walletService: WalletService) {}
 
   @Get('balance')
-  @ApiOperation({ summary: 'Get wallet balance and stats' })
+  @ApiOperation({ summary: 'Get booking-only CoBuddy Credits balance and bucket breakdown' })
   getBalance(@CurrentCustomer() customer: any) {
     return this.walletService.getBalance(customer.id);
+  }
+
+  @Post('pay-booking')
+  @ApiOperation({ summary: 'Pay an accepted booking using isolated CoBuddy Credits' })
+  payBookingWithCredits(
+    @CurrentCustomer() customer: any,
+    @Body() body: { bookingId: string; bucket?: 'paid' | 'promo' | 'test' },
+  ) {
+    return this.walletService.payBookingWithCredits(
+      customer.id,
+      body?.bookingId,
+      body?.bucket,
+    );
   }
 
   @Get('transactions')
@@ -60,31 +73,31 @@ export class WalletController {
   }
 
   @Get('bank-accounts')
-  @ApiOperation({ summary: 'Get saved bank accounts for payout' })
+  @ApiOperation({ summary: 'List legacy saved bank accounts (read-only; linking disabled)' })
   getBankAccounts(@CurrentCustomer() customer: any) {
     return this.walletService.getBankAccounts(customer.id);
   }
 
   @Post('bank-accounts')
-  @ApiOperation({ summary: 'Add and verify bank account for payout' })
+  @ApiOperation({ summary: 'DISABLED: Bank-account linking for customer withdrawals is disabled in all environments' })
   addBankAccount(@CurrentCustomer() customer: any, @Body() body: { accName: string; accNumber: string; ifsc: string }) {
     return this.walletService.addBankAccount(customer.id, body);
   }
 
   @Delete('bank-accounts/:id')
-  @ApiOperation({ summary: 'Delete saved bank account' })
+  @ApiOperation({ summary: 'Remove a legacy saved bank account' })
   deleteBankAccount(@CurrentCustomer() customer: any, @Param('id') id: string) {
     return this.walletService.deleteBankAccount(customer.id, id);
   }
 
   @Get('withdrawal-methods')
-  @ApiOperation({ summary: 'Get available withdrawal methods' })
+  @ApiOperation({ summary: 'DISABLED: Returns empty array — customer credits cannot be withdrawn' })
   getWithdrawalMethods(@CurrentCustomer() customer: any) {
     return this.walletService.getWithdrawalMethods(customer.id);
   }
 
   @Post('withdraw')
-  @ApiOperation({ summary: 'Withdraw money from wallet balance' })
+  @ApiOperation({ summary: 'DISABLED: Customer withdrawals are disabled in every environment' })
   withdrawMoney(@CurrentCustomer() customer: any, @Body() body: { amount: number; methodId?: string; type?: string }) {
     return this.walletService.withdrawMoney(customer.id, body);
   }

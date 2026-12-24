@@ -42,14 +42,26 @@ export class BookingController {
     return this.bookingService.getBooking(customer.id, id);
   }
 
+  @Get(':id/refund-quote')
+  @ApiOperation({ summary: 'Preview cancellation refund breakdown and eligible refund methods' })
+  getRefundQuote(@CurrentCustomer() customer: any, @Param('id') id: string) {
+    return this.bookingService.getRefundQuote(customer.id, id);
+  }
+
   @Patch(':id/cancel')
-  @ApiOperation({ summary: 'Cancel a booking' })
+  @ApiOperation({ summary: 'Cancel a booking with explicit refund method selection' })
   cancelBooking(
     @CurrentCustomer() customer: any,
     @Param('id') id: string,
     @Body() dto: CancelBookingDto,
   ) {
     return this.bookingService.cancelBooking(customer.id, id, dto);
+  }
+
+  @Post(':id/retry-refund')
+  @ApiOperation({ summary: 'Retry a pending_retry or failed provider refund on a cancelled booking' })
+  retryRefund(@CurrentCustomer() customer: any, @Param('id') id: string) {
+    return this.bookingService.retryRefund(customer.id, id);
   }
 
   @Patch(':id/modify')

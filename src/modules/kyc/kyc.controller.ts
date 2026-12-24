@@ -13,7 +13,7 @@ import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagg
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { KycService } from './kyc.service';
-import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
+import { SubmitKycDocumentDto, StartDigiLockerDto, CreateLivenessSessionDto, VerifyLivenessDto } from './dto/kyc.dto';
 
 const kycStorage = (folder: string) =>
   diskStorage({
@@ -168,6 +168,37 @@ export class KycController {
     validateUpload(file);
     const livenessUrl = `/api/v1/kyc/files/liveness/${file.filename}`;
     return this.kycService.submitLiveness(customer.id, livenessUrl);
+  }
+
+  @Post('liveness/session')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Create a server-bound liveness session with cryptographic nonce and randomized challenges' })
+  createLivenessSession(@CurrentCustomer() customer: any, @Body() dto: CreateLivenessSessionDto) {
+    return this.kycService.createLivenessSession(customer.id, dto.consentAccepted);
+  }
+
+  @Post('liveness/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Submit single front-camera selfie bound to session nonce (ignores client liveness flags)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: kycStorage('selfies'),
+      limits: { fileSize: 5 * 1024 * 1024 },
+      fileFilter: imageFileFilter,
+    }),
+  )
+  verifyLivenessSelfie(
+    @CurrentCustomer() customer: any,
+    @Body() dto: VerifyLivenessDto,
+    @UploadedFile() file: any,
+  ) {
+    if (!file?.filename) {
+      throw new BadRequestException('A single front-camera selfie image file is required.');
+    }
+    validateUpload(file, true);
+    const selfieUrl = `/api/v1/kyc/files/selfies/${file.filename}`;
+    return this.kycService.verifyLivenessSelfie(customer.id, dto.sessionId, dto.nonce, dto.consentAccepted, selfieUrl);
   }
 
   @Post('resubmit')

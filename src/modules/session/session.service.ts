@@ -13,6 +13,7 @@ import { BookingService } from '../booking/booking.service';
 import { UpdateCustomerSessionLocationDto } from './dto/session-location.dto';
 import { resolvePublicBookingRef } from '../../common/utils/booking-ref.util';
 import { FcmService } from '../notifications/fcm.service';
+import { SessionExtensionService } from './session-extension.service';
 
 @Injectable()
 export class SessionService {
@@ -23,6 +24,7 @@ export class SessionService {
     @Optional() private companionClient?: CompanionClientService,
     @Optional() private bookingService?: BookingService,
     @Optional() private fcmService?: FcmService,
+    @Optional() private sessionExtensionService?: SessionExtensionService,
   ) {}
 
   private isTerminalBookingStatus(status?: string | null): boolean {
@@ -62,6 +64,16 @@ export class SessionService {
     const durationMinutes = Number.isFinite(Number(rawDuration)) && Number(rawDuration) > 0
       ? Number(rawDuration)
       : 60;
+    const extensionMinutes = Math.max(0, Number(session.extensionMinutes ?? 0));
+    const startedDate = session.checkInTime || session.createdAt;
+    const startedAtIso = startedDate?.toISOString?.() ?? new Date().toISOString();
+    const explicitEnds = session.endsAt ? new Date(session.endsAt) : null;
+    const computedEnds =
+      explicitEnds && Number.isFinite(explicitEnds.getTime())
+        ? explicitEnds
+        : startedDate && Number.isFinite(new Date(startedDate).getTime())
+          ? new Date(new Date(startedDate).getTime() + durationMinutes * 60_000)
+          : null;
     return {
       id: session.id,
       bookingId: session.bookingId,
@@ -69,10 +81,14 @@ export class SessionService {
       companionId: session.companionId,
       customerId: session.customerId,
       status: effectiveStatus,
-      startedAt: (session.checkInTime || session.createdAt)?.toISOString() ?? new Date().toISOString(),
+      startedAt: startedAtIso,
       endedAt: session.checkOutTime?.toISOString() ?? null,
+      endsAt: computedEnds?.toISOString() ?? null,
+      serverTime: new Date().toISOString(),
       durationMinutes,
-      extensionMinutes: session.extensionMinutes ?? 0,
+      baseDurationMinutes: Math.max(0, durationMinutes - extensionMinutes),
+      extensionMinutes,
+      version: Number(session.version ?? 0),
       passCode: session.passCode ?? null,
       checkedIn: ['checked_in', 'active', 'extending', 'completed'].includes(effectiveStatus),
       tipAmount: session.tipAmount ?? 0,
@@ -350,81 +366,13 @@ export class SessionService {
     );
   }
 
-  async extendSession(customerId: string, sessionId: string, extraMinutes: number) {
+  async extendSession(_customerId: string, _sessionId: string, extraMinutes: number) {
     if (!Number.isInteger(extraMinutes) || extraMinutes < 15 || extraMinutes > 180) {
       throw new BadRequestException('Extension duration must be between 15 and 180 minutes.');
     }
-    if (!this.isSimulatedPaymentsEnabled()) {
-      throw new ServiceUnavailableException(
-        'Session extensions require Companion approval and confirmed payment processing. No duration change or payment was applied.',
-      );
-    }
-
-    const session = await this.prisma.customerSession.findFirst({
-      where: {
-        OR: [{ id: sessionId }, { bookingId: sessionId }],
-        customerId,
-      },
-      include: { booking: true },
-    });
-    if (!session) throw new NotFoundException('Session not found');
-    if (!['active', 'extending'].includes(session.status)) {
-      throw new BadRequestException('Only an active session can be extended.');
-    }
-
-    const currentMinutes =
-      session.totalMinutes ??
-      Math.round(Number(session.booking?.durationHours || 1) * 60);
-    const hourlyRate = Number(session.booking?.baseRate || 500);
-    const extraCharge = Math.max(0, Math.round(hourlyRate * (extraMinutes / 60)));
-    const newTotalMinutes = currentMinutes + extraMinutes;
-
-    if (session.bookingId && this.companionClient?.extendSession) {
-      await this.companionClient.extendSession(session.bookingId, extraMinutes);
-    }
-
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const updatedSession = await tx.customerSession.update({
-        where: { id: session.id },
-        data: {
-          extensionMinutes: { increment: extraMinutes },
-          totalMinutes: newTotalMinutes,
-        },
-        include: { booking: true },
-      });
-
-      if (session.bookingId) {
-        await tx.customerBooking.update({
-          where: { id: session.bookingId },
-          data: {
-            durationHours: Number((newTotalMinutes / 60).toFixed(2)),
-            totalAmount: { increment: extraCharge },
-          },
-        });
-      }
-
-      if (extraCharge > 0) {
-        await tx.customerTransaction.create({
-          data: {
-            customerId,
-            bookingId: session.bookingId,
-            type: 'session_payment',
-            amount: extraCharge,
-            description: `Session extension (+${extraMinutes} min)`,
-            paymentSource: 'CoBuddy Pay',
-            referenceId: `EXT_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
-            status: 'completed',
-          },
-        });
-      }
-
-      return updatedSession;
-    });
-
-    return {
-      ...this.toSessionResponse(updated),
-      extensionCharge: extraCharge,
-    };
+    throw new ServiceUnavailableException(
+      'Direct session extensions are disabled. Use POST /api/v1/sessions/:id/extensions so Companion approves and payment is verified before extending.',
+    );
   }
 
   async endSession(customerId: string, sessionId: string, tip?: number) {
@@ -493,6 +441,10 @@ export class SessionService {
     });
 
     if (session.bookingId) {
+      await this.sessionExtensionService?.expireOpenExtensionsForBooking?.(
+        session.bookingId,
+        'session_completed',
+      ).catch(() => {});
       void this.fcmService?.sendToCustomer(customerId, {
         title: 'Session Completed',
         body: `Your session with ${session.booking?.companionName || 'your companion'} has ended.`,

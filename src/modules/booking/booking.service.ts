@@ -799,7 +799,161 @@ export class BookingService {
     return this.buildBookingResponse(booking);
   }
 
-  // ── CANCEL BOOKING (Tiered Refund Calculation) ────────────────────────────
+  private computeRefundQuoteData(booking: any) {
+    const now = new Date();
+    const bookingTime = new Date(booking.date);
+    const diffHours =
+      (bookingTime.getTime() - now.getTime()) / (1000 * 60 * 60);
+
+    let refundPercent = 100;
+    if (diffHours >= 48) {
+      refundPercent = 100;
+    } else if (diffHours >= 24) {
+      refundPercent = 50;
+    } else {
+      refundPercent = 0;
+    }
+
+    const totalAmount = Math.round(Number(booking.totalAmount || 0) * 100) / 100;
+    const isPaid = booking.paymentStatus === 'completed';
+    const rawRefund = Math.round(((totalAmount * refundPercent) / 100) * 100) / 100;
+    const refundableAmount = isPaid ? rawRefund : 0;
+    const cancellationFee = isPaid
+      ? Math.max(0, Math.round((totalAmount - refundableAmount) * 100) / 100)
+      : 0;
+    const policyApplied =
+      diffHours >= 48
+        ? '48h+ Tier (100%)'
+        : diffHours >= 24
+          ? '24-48h Tier (50%)'
+          : '<24h Tier (0%)';
+
+    const creditPaidAmount = Number(booking.creditPaidAmount ?? 0);
+    const creditPaidBucket = (booking.creditPaidBucket || null) as
+      | 'paid'
+      | 'promo'
+      | 'test'
+      | null;
+    const paidWithCredits = creditPaidAmount > 0 && Boolean(creditPaidBucket);
+
+    const isProd = process.env.NODE_ENV === 'production';
+    const hasLiveCreditsApproved = process.env.ALLOW_LIVE_CREDIT_REFUNDS === 'true';
+    const creditRefundMode: 'live' | 'demo' | 'disabled' =
+      isProd && hasLiveCreditsApproved
+        ? 'live'
+        : !isProd
+          ? 'demo'
+          : 'disabled';
+    const alreadyRefunded =
+      booking.paymentStatus === 'refunded' ||
+      booking.refundStatus === 'processing' ||
+      booking.refundStatus === 'completed';
+
+    return {
+      diffHours,
+      refundPercent: isPaid ? refundPercent : 0,
+      policyApplied,
+      totalAmount,
+      isPaid,
+      refundableAmount,
+      cancellationFee,
+      paidWithCredits,
+      creditPaidAmount,
+      creditPaidBucket,
+      creditRefundMode,
+      alreadyRefunded,
+    };
+  }
+
+  // ── GET REFUND QUOTE (Preview Before Cancellation) ────────────────────────
+  async getRefundQuote(customerId: string, bookingId: string) {
+    const cleanId = (bookingId || '').trim();
+    const booking = await this.prisma.customerBooking.findFirst({
+      where: {
+        customerId,
+        OR: [{ id: cleanId }, { bookingRef: cleanId }],
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+
+    const q = this.computeRefundQuoteData(booking);
+    const isTestBooking = booking.paymentMode === 'test';
+    const creditMethodEnabled = q.paidWithCredits || q.creditRefundMode !== 'disabled';
+    const creditIsTest = q.paidWithCredits
+      ? q.creditPaidBucket === 'test'
+      : q.creditRefundMode === 'demo' || isTestBooking;
+
+    const availableMethods = q.paidWithCredits
+      ? [
+          {
+            id: 'cobuddy_credits' as const,
+            label: `Return to CoBuddy Credits (${q.creditPaidBucket})`,
+            description:
+              'Original payment used CoBuddy Credits. Refunds return to the same eligible credit bucket and cannot be withdrawn.',
+            processingTime: 'Instant',
+            requiresConsent: false,
+            isTestMode: q.creditPaidBucket === 'test',
+            enabled: true,
+            disabledReason: null,
+          },
+        ]
+      : [
+          {
+            id: 'original_payment' as const,
+            label: 'Original Payment Method',
+            description:
+              'Refund back to the original UPI, card, or bank account via Razorpay.',
+            processingTime: '5–7 business days (bank dependent)',
+            requiresConsent: false,
+            isTestMode: isTestBooking,
+            enabled: true,
+            disabledReason: null,
+          },
+          {
+            id: 'cobuddy_credits' as const,
+            label: creditIsTest
+              ? 'Instant CoBuddy Credits (DEMO ONLY)'
+              : 'Instant CoBuddy Credits',
+            description: creditIsTest
+              ? 'Optional demo-only booking credit (Test Credits bucket — no real money, non-withdrawable).'
+              : 'Optional booking-only credits for future CoBuddy bookings. Cannot be withdrawn to cash, UPI, or bank.',
+            processingTime: 'Instant',
+            requiresConsent: true,
+            isTestMode: creditIsTest,
+            enabled: creditMethodEnabled,
+            disabledReason: creditMethodEnabled
+              ? null
+              : 'Live CoBuddy Credits refunds are pending compliance approval. Use Original Payment Method.',
+          },
+        ];
+
+    return {
+      bookingId: booking.id,
+      status: booking.status,
+      paymentStatus: booking.paymentStatus,
+      paymentMode: booking.paymentMode ?? (isTestBooking ? 'test' : null),
+      isPaid: q.isPaid,
+      currency: 'INR',
+      totalAmount: q.totalAmount,
+      hoursBeforeStart: Math.round(q.diffHours),
+      refundPercent: q.refundPercent,
+      policyApplied: q.policyApplied,
+      refundableAmount: q.refundableAmount,
+      cancellationFee: q.cancellationFee,
+      paidWithCredits: q.paidWithCredits,
+      creditPaidAmount: q.creditPaidAmount,
+      creditPaidBucket: q.creditPaidBucket,
+      alreadyRefunded: q.alreadyRefunded,
+      refundStatus: booking.refundStatus ?? 'none',
+      refundMethod: booking.refundMethod ?? null,
+      refundId: booking.refundId ?? null,
+      creditRefundMode: q.creditRefundMode,
+      defaultRefundMethod: q.paidWithCredits ? 'cobuddy_credits' : 'original_payment',
+      availableMethods,
+    };
+  }
+
+  // ── CANCEL BOOKING (Tiered Refund Calculation + Explicit Refund Choice) ───
   async cancelBooking(
     customerId: string,
     bookingId: string,
@@ -822,107 +976,229 @@ export class BookingService {
       );
     }
 
-    // Calculate hours remaining until booking date
-    const now = new Date();
-    const bookingTime = new Date(booking.date);
-    const diffHours =
-      (bookingTime.getTime() - now.getTime()) / (1000 * 60 * 60);
-
-    let refundPercent = 100;
-    if (diffHours >= 48) {
-      refundPercent = 100;
-    } else if (diffHours >= 24) {
-      refundPercent = 50;
-    } else {
-      refundPercent = 0;
+    const q = this.computeRefundQuoteData(booking);
+    if (q.alreadyRefunded) {
+      throw new BadRequestException(
+        'A refund has already been initiated or completed for this booking.',
+      );
     }
 
-    const refundAmount = Math.round(
-      (booking.totalAmount * refundPercent) / 100,
-    );
-
-    const isPaid = booking.paymentStatus === 'completed';
-    const actualRefundAmount = isPaid ? refundAmount : 0;
+    const actualRefundAmount = q.refundableAmount;
+    const isProd = process.env.NODE_ENV === 'production';
     const allowSimulatedRefunds =
-      process.env.NODE_ENV !== 'production' &&
+      !isProd &&
       (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' ||
         process.env.ALLOW_SIMULATED_REFUNDS === 'true');
 
+    // Determine authoritative refund destination (never force wallet refunds!)
+    let chosenMethod: 'original_payment' | 'cobuddy_credits' = q.paidWithCredits
+      ? 'cobuddy_credits'
+      : dto.refundMethod === 'cobuddy_credits'
+        ? 'cobuddy_credits'
+        : 'original_payment';
+    let targetCreditBucket: 'paid' | 'promo' | 'test' | null = null;
+    let refundConsentAt: Date | null = null;
     let providerRefundId: string | null = null;
-    let refundSourceLabel = 'CoBuddy Wallet';
-    if (actualRefundAmount > 0) {
-      const paidOrder = this.prisma.customerRazorpayOrder?.findFirst
-        ? await this.prisma.customerRazorpayOrder.findFirst({
-            where: { bookingId, customerId, status: 'paid' },
-            orderBy: { updatedAt: 'desc' },
-          })
-        : null;
-      const keyId = process.env.RAZORPAY_KEY_ID;
-      const keySecret = process.env.RAZORPAY_KEY_SECRET;
-      const canIssueProviderRefund =
-        Boolean(paidOrder?.paymentId) &&
-        !String(paidOrder?.paymentId || '').startsWith('pay_sim_') &&
-        Boolean(keyId && keySecret);
+    let providerRefundFinal = false;
+    let providerRefundPendingRetry = false;
+    let refundSourceLabel = 'Razorpay';
+    let providerErrorNote: string | null = null;
 
-      if (canIssueProviderRefund) {
-        try {
-          const rzpRes = await fetch(
-            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paidOrder!.paymentId!)}/refund`,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
-              },
-              body: JSON.stringify({
-                amount: Math.round(actualRefundAmount * 100),
-                notes: { bookingId, customerId, reason: dto.reason || 'Customer cancelled' },
-              }),
-              signal: AbortSignal.timeout(12000),
-            },
-          );
-          if (!rzpRes.ok) {
-            throw new Error(`Provider refund failed with HTTP ${rzpRes.status}`);
-          }
-          const refundJson = (await rzpRes.json()) as { id?: string };
-          if (!refundJson?.id) {
-            throw new Error('Payment provider did not return a refund ID.');
-          }
-          providerRefundId = refundJson.id;
-          refundSourceLabel = 'Razorpay';
-        } catch {
-          throw new ServiceUnavailableException(
-            'Payment-provider refund could not be processed. The booking remains active and no fake refund was recorded.',
+    if (actualRefundAmount > 0) {
+      if (q.paidWithCredits && q.creditPaidBucket) {
+        // Bookings paid with credits ALWAYS return to the exact same eligible bucket.
+        chosenMethod = 'cobuddy_credits';
+        targetCreditBucket = q.creditPaidBucket;
+        refundSourceLabel = `CoBuddy Credits (${targetCreditBucket})`;
+      } else if (chosenMethod === 'cobuddy_credits') {
+        if (dto.refundCreditConsent !== true) {
+          throw new BadRequestException(
+            'Explicit consent is required to receive refunds as booking-only CoBuddy Credits.',
           );
         }
-      } else if (!allowSimulatedRefunds) {
-        throw new ServiceUnavailableException(
-          'A payment-provider refund is required but refunds are not configured. The booking was not cancelled and no wallet credit was issued.',
-        );
+        if (isProd && q.creditRefundMode !== 'live') {
+          throw new ForbiddenException(
+            'Instant CoBuddy Credits refunds are not enabled in production yet. Please choose Original Payment Method.',
+          );
+        }
+        refundConsentAt = new Date();
+        // Demo/test mode credits MUST stay isolated in testCredits — never paidCredits.
+        targetCreditBucket =
+          isProd && q.creditRefundMode === 'live' && booking.paymentMode !== 'test'
+            ? 'paid'
+            : 'test';
+        refundSourceLabel =
+          targetCreditBucket === 'test'
+            ? 'CoBuddy Credits (Test/Demo)'
+            : 'CoBuddy Credits (Paid)';
+      } else {
+        // Default: Original Payment Method via Razorpay refund API
+        const paidOrder = this.prisma.customerRazorpayOrder?.findFirst
+          ? await this.prisma.customerRazorpayOrder.findFirst({
+              where: { bookingId, customerId, status: 'paid' },
+              orderBy: { updatedAt: 'desc' },
+            })
+          : null;
+        const keyId = process.env.RAZORPAY_KEY_ID;
+        const keySecret = process.env.RAZORPAY_KEY_SECRET;
+        const canIssueProviderRefund =
+          Boolean(paidOrder?.paymentId) &&
+          !String(paidOrder?.paymentId || '').startsWith('pay_sim_') &&
+          Boolean(keyId && keySecret);
+
+        if (canIssueProviderRefund) {
+          try {
+            const receiptKey = `ref_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 34)}`;
+            const rzpRes = await fetch(
+              `https://api.razorpay.com/v1/payments/${encodeURIComponent(paidOrder!.paymentId!)}/refund`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+                },
+                body: JSON.stringify({
+                  amount: Math.round(actualRefundAmount * 100),
+                  receipt: receiptKey,
+                  notes: {
+                    bookingId,
+                    customerId,
+                    reason: dto.reason || 'Customer cancelled',
+                    idempotencyKey: `refund_${bookingId}`,
+                  },
+                }),
+                signal: AbortSignal.timeout(12000),
+              },
+            );
+            if (!rzpRes.ok) {
+              throw new Error(`Provider refund failed with HTTP ${rzpRes.status}`);
+            }
+            const refundJson = (await rzpRes.json()) as {
+              id?: string;
+              status?: string;
+            };
+            if (!refundJson?.id) {
+              throw new Error('Payment provider did not return a refund ID.');
+            }
+            providerRefundId = refundJson.id;
+            providerRefundFinal = refundJson.status === 'processed';
+            refundSourceLabel =
+              booking.paymentMode === 'test' ||
+              String(keyId || '').startsWith('rzp_test_')
+                ? 'Razorpay (Test Mode)'
+                : 'Razorpay';
+          } catch {
+            // Do NOT trap customer in an active booking on provider error — record Cancellation + Refund Pending Retry honestly.
+            providerRefundPendingRetry = true;
+            refundSourceLabel = 'Razorpay (Pending Retry)';
+            providerErrorNote =
+              'Payment provider could not process the refund immediately. Your booking is cancelled and the refund is queued for retry — no fake refund was recorded.';
+          }
+        } else if (allowSimulatedRefunds) {
+          // Non-prod simulated fallback goes strictly into isolated testCredits (never paidCredits).
+          chosenMethod = 'cobuddy_credits';
+          targetCreditBucket = 'test';
+          refundSourceLabel = 'CoBuddy Credits (Test/Demo)';
+        } else {
+          // Gateway unconfigured for original refund: cancel honestly as Refund Pending instead of leaving booking active.
+          providerRefundPendingRetry = true;
+          refundSourceLabel = 'Razorpay (Pending Configuration)';
+          providerErrorNote =
+            'Refund provider is not currently available. Your booking is cancelled and your refund obligation is marked Pending Retry.';
+        }
       }
     }
+
+    const isCreditRefund =
+      actualRefundAmount > 0 &&
+      chosenMethod === 'cobuddy_credits' &&
+      Boolean(targetCreditBucket);
+    const generatedRefundRef = providerRefundPendingRetry
+      ? `PENDING_REF_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`
+      : providerRefundId ||
+        `REF_CR_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`;
+    const refundStatusValue =
+      actualRefundAmount <= 0
+        ? 'none'
+        : providerRefundPendingRetry
+          ? 'pending_retry'
+          : isCreditRefund || providerRefundFinal
+            ? 'completed'
+            : 'processing';
+    const nextPaymentStatus =
+      actualRefundAmount > 0 && (isCreditRefund || providerRefundFinal)
+        ? 'refunded'
+        : booking.paymentStatus;
+    const isTestRefund =
+      isCreditRefund
+        ? targetCreditBucket === 'test'
+        : booking.paymentMode === 'test' ||
+          String(process.env.RAZORPAY_KEY_ID || '').startsWith('rzp_test_');
 
     let updated: any;
     if (actualRefundAmount > 0) {
       updated = await this.prisma.$transaction(async (tx) => {
-        const nextBooking = await tx.customerBooking.update({
-          where: { id: bookingId },
+        const claimed = await tx.customerBooking.updateMany({
+          where: {
+            id: bookingId,
+            customerId,
+            status: { in: cancellableStatuses as any },
+            paymentStatus: 'completed',
+            OR: [
+              { refundStatus: null },
+              { refundStatus: { notIn: ['processing', 'completed', 'pending_retry'] } },
+            ],
+          } as any,
           data: {
             status: 'cancelled',
-            paymentStatus: 'refunded',
+            paymentStatus: nextPaymentStatus as any,
             cancelReason: dto.reason,
             cancelledAt: new Date(),
-          },
+            refundMethod: chosenMethod,
+            refundStatus: refundStatusValue,
+            refundAmount: actualRefundAmount,
+            refundId: providerRefundPendingRetry ? null : generatedRefundRef,
+            ...(refundConsentAt ? { refundConsentAt } : {}),
+          } as any,
+        });
+        if (!claimed.count) {
+          throw new BadRequestException(
+            'Booking cancellation or refund was already processed.',
+          );
+        }
+        const nextBooking = await tx.customerBooking.findUnique({
+          where: { id: bookingId },
         });
         await tx.customerSession?.updateMany?.({
           where: { bookingId },
           data: { status: 'cancelled' },
         });
-        if (!providerRefundId) {
+        if (isCreditRefund && targetCreditBucket) {
+          const bucketField =
+            targetCreditBucket === 'promo'
+              ? 'promoCredits'
+              : targetCreditBucket === 'test'
+                ? 'testCredits'
+                : 'paidCredits';
           await tx.customerWallet.upsert({
             where: { customerId },
-            update: { balance: { increment: actualRefundAmount } },
-            create: { customerId, balance: actualRefundAmount, currency: 'INR' },
+            update: {
+              balance: { increment: actualRefundAmount },
+              [bucketField]: { increment: actualRefundAmount },
+            } as any,
+            create: {
+              customerId,
+              balance: actualRefundAmount,
+              paidCredits: targetCreditBucket === 'paid' ? actualRefundAmount : 0,
+              promoCredits: targetCreditBucket === 'promo' ? actualRefundAmount : 0,
+              testCredits: targetCreditBucket === 'test' ? actualRefundAmount : 0,
+              currency: 'INR',
+            } as any,
+          });
+        } else if (refundStatusValue === 'processing' || refundStatusValue === 'pending_retry') {
+          await tx.customerWallet.updateMany?.({
+            where: { customerId },
+            data: { pendingRefunds: { increment: actualRefundAmount } },
           });
         }
         await tx.customerTransaction.create({
@@ -931,13 +1207,17 @@ export class BookingService {
             bookingId,
             type: 'refund',
             amount: actualRefundAmount,
-            description: `Refund for cancelled booking with ${booking.companionName || 'Companion'} (${refundPercent}% policy)`,
+            description: providerRefundPendingRetry
+              ? `${isTestRefund ? '[TEST MODE] ' : ''}Cancellation recorded — refund pending retry (${q.refundPercent}% policy)`
+              : isCreditRefund
+                ? `${isTestRefund ? '[TEST/DEMO] ' : ''}Refund to CoBuddy Credits (${targetCreditBucket}) for cancelled booking (${q.refundPercent}% policy)`
+                : `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method for cancelled booking (${q.refundPercent}% policy)`,
             paymentSource: refundSourceLabel,
-            referenceId:
-              providerRefundId ||
-              `REF_${crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase()}`,
-            status: 'completed',
-          },
+            referenceId: generatedRefundRef,
+            creditBucket: targetCreditBucket,
+            isTestMode: isTestRefund,
+            status: refundStatusValue === 'completed' ? 'completed' : 'pending',
+          } as any,
         });
         return nextBooking;
       });
@@ -948,7 +1228,9 @@ export class BookingService {
           status: 'cancelled',
           cancelReason: dto.reason,
           cancelledAt: new Date(),
-        },
+          refundStatus: 'none',
+          refundAmount: 0,
+        } as any,
       });
     }
 
@@ -969,28 +1251,177 @@ export class BookingService {
       this.companionClient
         .cancelBookingRequest?.(bookingId, dto.reason)
         ?.catch(() => {});
-      if (actualRefundAmount > 0) {
+      if (actualRefundAmount > 0 && refundStatusValue === 'completed') {
         this.companionClient
           .syncBookingPaymentStatus?.(bookingId, 'refunded')
           ?.catch(() => {});
       }
     }
+    // Explicitly stop Admin live tracking & customer room stream on booking cancellation
+    const adminUrl = (process.env.ADMIN_API_URL || '').replace(/\/+$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
+    if (adminUrl && internalSecret) {
+      void fetch(`${adminUrl}/api/internal/sessions/location/stop`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-internal-service-key': internalSecret },
+        body: JSON.stringify({
+          bookingId,
+          userId: customerId,
+          userType: 'CUSTOMER',
+          reason: 'booking_cancelled',
+        }),
+        signal: AbortSignal.timeout(5000),
+      }).catch(() => {});
+    }
 
-    // Process wallet refund ONLY if booking was actually paid
     const response = this.buildBookingResponse(updated);
     return {
       ...response,
       cancellationSummary: {
-        hoursBeforeStart: Math.round(diffHours),
-        refundPercent: isPaid ? refundPercent : 0,
+        hoursBeforeStart: Math.round(q.diffHours),
+        refundPercent: q.refundPercent,
         refundAmount: actualRefundAmount,
-        policyApplied:
-          diffHours >= 48
-            ? '48h+ Tier (100%)'
-            : diffHours >= 24
-              ? '24-48h Tier (50%)'
-              : '<24h Tier (0%)',
+        cancellationFee: q.cancellationFee,
+        refundMethod: actualRefundAmount > 0 ? chosenMethod : null,
+        refundStatus: refundStatusValue,
+        refundId: actualRefundAmount > 0 && !providerRefundPendingRetry ? generatedRefundRef : null,
+        refundRetryable: providerRefundPendingRetry,
+        providerError: providerErrorNote,
+        creditBucket: targetCreditBucket,
+        isTestMode: actualRefundAmount > 0 ? isTestRefund : false,
+        policyApplied: q.policyApplied,
       },
+    };
+  }
+
+  // ── RETRY PENDING REFUND (Idempotent Claim + Provider Verification) ────────
+  async retryRefund(customerId: string, bookingId: string) {
+    const booking = await this.prisma.customerBooking.findFirst({
+      where: { id: bookingId, customerId },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.status !== 'cancelled') {
+      throw new BadRequestException('Only a cancelled booking can retry a pending refund.');
+    }
+    const amount = Math.round(Number((booking as any).refundAmount ?? 0) * 100) / 100;
+    if (amount <= 0 || booking.paymentStatus === 'refunded') {
+      throw new BadRequestException('No pending refund is due for this booking.');
+    }
+    const currentStatus = String((booking as any).refundStatus || '');
+    if (!['pending_retry', 'failed'].includes(currentStatus)) {
+      throw new BadRequestException(`Refund cannot be retried in status: ${currentStatus || 'none'}`);
+    }
+
+    const paidOrder = this.prisma.customerRazorpayOrder?.findFirst
+      ? await this.prisma.customerRazorpayOrder.findFirst({
+          where: { bookingId, customerId, status: 'paid' },
+          orderBy: { updatedAt: 'desc' },
+        })
+      : null;
+    const keyId = process.env.RAZORPAY_KEY_ID;
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!paidOrder?.paymentId || !keyId || !keySecret) {
+      throw new ServiceUnavailableException(
+        'Refund provider is not configured. Your refund remains Pending Retry.',
+      );
+    }
+
+    // Atomic claim prevents concurrent double-refund API requests
+    const claim = await this.prisma.customerBooking.updateMany({
+      where: {
+        id: bookingId,
+        customerId,
+        status: 'cancelled',
+        paymentStatus: 'completed',
+        refundStatus: { in: ['pending_retry', 'failed'] },
+      } as any,
+      data: { refundStatus: 'processing' } as any,
+    });
+    if (!claim.count) {
+      throw new BadRequestException('A refund retry is already in progress or completed.');
+    }
+
+    let refundJson: { id?: string; status?: string };
+    try {
+      const receiptKey = `ref_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 34)}`;
+      const rzpRes = await fetch(
+        `https://api.razorpay.com/v1/payments/${encodeURIComponent(paidOrder.paymentId)}/refund`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+          },
+          body: JSON.stringify({
+            amount: Math.round(amount * 100),
+            receipt: receiptKey,
+            notes: {
+              bookingId,
+              customerId,
+              reason: 'Customer refund retry',
+              idempotencyKey: `refund_${bookingId}`,
+            },
+          }),
+          signal: AbortSignal.timeout(12000),
+        },
+      );
+      if (!rzpRes.ok) {
+        throw new Error(`Provider HTTP ${rzpRes.status}`);
+      }
+      refundJson = (await rzpRes.json()) as { id?: string; status?: string };
+      if (!refundJson?.id) throw new Error('Missing refund id');
+    } catch {
+      await this.prisma.customerBooking.updateMany({
+        where: { id: bookingId, customerId, refundStatus: 'processing' } as any,
+        data: { refundStatus: 'pending_retry' } as any,
+      });
+      throw new ServiceUnavailableException(
+        'Payment provider refund retry failed. Your booking remains cancelled and refund stays Pending Retry.',
+      );
+    }
+
+    const final = refundJson.status === 'processed';
+    const nextStatus = final ? 'completed' : 'processing';
+    const isTestRefund =
+      booking.paymentMode === 'test' || String(keyId).startsWith('rzp_test_');
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.customerBooking.update({
+        where: { id: bookingId },
+        data: {
+          refundId: refundJson.id,
+          refundStatus: nextStatus,
+          ...(final ? { paymentStatus: 'refunded' } : {}),
+        } as any,
+      });
+      await tx.customerTransaction.updateMany?.({
+        where: { bookingId, type: 'refund', status: 'pending' },
+        data: {
+          referenceId: refundJson.id,
+          paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
+          status: final ? 'completed' : 'pending',
+          description: `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : 'Processing'})`,
+        },
+      });
+      if (final) {
+        await tx.customerWallet.updateMany?.({
+          where: { customerId, pendingRefunds: { gte: amount } },
+          data: { pendingRefunds: { decrement: amount } },
+        });
+      }
+    });
+
+    if (final) {
+      void this.companionClient?.syncBookingPaymentStatus?.(bookingId, 'refunded')?.catch(() => {});
+    }
+
+    return {
+      success: true,
+      bookingId,
+      refundId: refundJson.id,
+      refundStatus: nextStatus,
+      refundAmount: amount,
+      isTestMode: isTestRefund,
     };
   }
 
@@ -1297,6 +1728,13 @@ export class BookingService {
       cancelReason: booking.cancelReason,
       declineReason: booking.declineReason,
       paymentStatus: booking.paymentStatus,
+      paymentMode: booking.paymentMode ?? null,
+      creditPaidAmount: Number(booking.creditPaidAmount ?? 0),
+      creditPaidBucket: booking.creditPaidBucket ?? null,
+      refundMethod: booking.refundMethod ?? null,
+      refundStatus: booking.refundStatus ?? null,
+      refundAmount: Number(booking.refundAmount ?? 0),
+      refundId: booking.refundId ?? null,
       requestedAt: booking.requestedAt,
       acceptedAt: booking.acceptedAt,
       cancelledAt: booking.cancelledAt,
@@ -1359,12 +1797,24 @@ export class BookingService {
       }
       if (status === 'in_progress') {
         const syncStart = dto.startedAt ? new Date(dto.startedAt) : new Date();
+        const durationMins = Math.max(
+          30,
+          Number(
+            booking.sessions?.[0]?.totalMinutes ??
+              Math.round(Number(booking.durationHours || 1) * 60),
+          ),
+        );
+        const authoritativeEnd =
+          booking.sessions?.[0]?.endsAt
+            ? new Date(booking.sessions[0].endsAt)
+            : new Date(syncStart.getTime() + durationMins * 60_000);
         await this.prisma.customerSession.updateMany({
           where: { bookingId },
           data: {
             status: 'active',
             checkInTime: syncStart,
-          },
+            endsAt: authoritativeEnd,
+          } as any,
         });
         const existingNotif = await this.prisma.customerNotification.findFirst({
           where: { customerId: booking.customerId, category: 'session', title: { contains: 'Started' } },
@@ -1409,22 +1859,15 @@ export class BookingService {
             checkOutTime: new Date(),
           },
         });
-      }
-      if (dto.extraMinutes && dto.extraMinutes > 0) {
-        await this.prisma.customerSession.updateMany({
-          where: { bookingId },
-          data: {
-            extensionMinutes: { increment: dto.extraMinutes },
-            totalMinutes: { increment: dto.extraMinutes },
+        await (this.prisma as any).customerSessionExtension?.updateMany?.({
+          where: {
+            bookingId,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
           },
-        });
-        await this.prisma.customerBooking.updateMany({
-          where: { id: bookingId },
-          data: {
-            durationHours: { increment: dto.extraMinutes / 60 },
-          },
-        });
+          data: { status: 'EXPIRED', declineReason: 'session_completed' },
+        }).catch?.(() => {});
       }
+      // Security: legacy dto.extraMinutes bypass removed — only verified paid CustomerSessionExtension records extend a session.
       if (this.companionClient) {
         const syncPayload = await this.buildAdminBookingSyncPayload(booking, status, syncMetaOptions);
         await this.companionClient.syncBookingToAdmin(syncPayload);
@@ -1578,50 +2021,7 @@ export class BookingService {
     } else if (status === 'in_progress' || status === 'active') {
       await this.prisma.$transaction(async (tx) => {
         if (dto.extraMinutes && dto.extraMinutes > 0) {
-          const existingSession = await tx.customerSession.findFirst({
-            where: { bookingId },
-          });
-          const curMins =
-            existingSession?.totalMinutes ??
-            Math.round(Number(booking.durationHours || 1) * 60);
-          const nextMins = curMins + dto.extraMinutes;
-          const extraCharge = Math.max(
-            0,
-            Math.round(Number(booking.baseRate || 500) * (dto.extraMinutes / 60)),
-          );
-          await tx.customerBooking.update({
-            where: { id: bookingId, status: booking.status },
-            data: {
-              status: 'in_progress',
-              durationHours: Number((nextMins / 60).toFixed(2)),
-              totalAmount: { increment: extraCharge },
-            },
-          });
-          await tx.customerSession.updateMany({
-            where: { bookingId },
-            data: {
-              status: 'active',
-              totalMinutes: nextMins,
-              extensionMinutes: { increment: dto.extraMinutes },
-            },
-          });
-          await tx.customerNotification.create({
-            data: {
-              customerId: booking.customerId,
-              title: `Session Extended +${dto.extraMinutes} min`,
-              description: `${booking.companionName || 'Your companion'} confirmed a ${dto.extraMinutes}-minute session extension.`,
-              category: 'session',
-              icon: 'clock-plus-outline',
-              iconColor: '#D4AF37',
-              route: 'ActiveSessionScreen',
-              stack: 'LiveSessionStack',
-              routeParams: {
-                bookingId: booking.id,
-                companionId: booking.companionId,
-                companionName: booking.companionName,
-              },
-            },
-          });
+          // Security: unverified dto.extraMinutes bypass disabled; extensions require approval + verified payment.
           return;
         }
 
@@ -1631,12 +2031,21 @@ export class BookingService {
         });
 
         const syncStart = dto.startedAt ? new Date(dto.startedAt) : new Date();
+        const durationMins = Math.max(
+          30,
+          Number(
+            booking.sessions?.[0]?.totalMinutes ??
+              Math.round(Number(booking.durationHours || 1) * 60),
+          ),
+        );
+        const authoritativeEnd = new Date(syncStart.getTime() + durationMins * 60_000);
         await tx.customerSession.updateMany({
           where: { bookingId },
           data: {
             status: 'active',
             checkInTime: syncStart,
-          },
+            endsAt: authoritativeEnd,
+          } as any,
         });
 
         await tx.customerNotification.create({
@@ -1672,6 +2081,13 @@ export class BookingService {
             checkOutTime: new Date(),
           },
         });
+        await (tx as any).customerSessionExtension?.updateMany?.({
+          where: {
+            bookingId,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
+          },
+          data: { status: 'EXPIRED', declineReason: 'session_completed' },
+        }).catch?.(() => {});
 
         await tx.customerNotification.create({
           data: {
@@ -1722,6 +2138,13 @@ export class BookingService {
           where: { bookingId },
           data: { status: 'cancelled' },
         });
+        await (tx as any).customerSessionExtension?.updateMany?.({
+          where: {
+            bookingId,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
+          },
+          data: { status: 'EXPIRED', declineReason: 'session_cancelled' },
+        }).catch?.(() => {});
 
         if (refundTotal > 0) {
           await tx.customerWallet.upsert({

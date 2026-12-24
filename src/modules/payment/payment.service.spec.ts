@@ -149,7 +149,7 @@ describe('PaymentService security boundaries', () => {
     );
     expect(tx.customerWallet.update).toHaveBeenCalledWith({
       where: { customerId: 'customer-1' },
-      data: { balance: { increment: 12.34 } },
+      data: { balance: { increment: 12.34 }, testCredits: { increment: 12.34 } },
     });
     expect(tx.customerTransaction.create).toHaveBeenCalledTimes(1);
   });
@@ -246,7 +246,7 @@ describe('PaymentService security boundaries', () => {
       );
       expect(tx.customerWallet.update).toHaveBeenCalledWith({
         where: { customerId: 'customer-1' },
-        data: { balance: { increment: 100 } },
+        data: { balance: { increment: 100 }, testCredits: { increment: 100 } },
       });
       expect(tx.customerTransaction.create).toHaveBeenCalledTimes(1);
     });
@@ -330,6 +330,167 @@ describe('PaymentService security boundaries', () => {
         service.verifyWalletTopup('another-customer', verification()),
       ).rejects.toThrow('does not belong');
       expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('refund webhooks', () => {
+    const secret = 'test-only-webhook-secret';
+    const sign = (body: string) =>
+      crypto.createHmac('sha256', secret).update(body).digest('hex');
+
+    it('marks refund completed and decrements pendingRefunds once on refund.processed', async () => {
+      process.env.RAZORPAY_WEBHOOK_SECRET = secret;
+      const refundTx = {
+        customerTransaction: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'tx_ref_1',
+            customerId: 'cust_1',
+            bookingId: 'bk_1',
+            amount: 500,
+            status: 'pending',
+          }),
+          updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        },
+        customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        customerWallet: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      };
+      prisma.$transaction.mockImplementation((cb) => cb(refundTx as any));
+
+      const raw = JSON.stringify({
+        event: 'refund.processed',
+        payload: { refund: { entity: { id: 'rfnd_123', notes: { bookingId: 'bk_1' } } } },
+      });
+      await expect(service.handleWebhook(sign(raw), raw)).resolves.toMatchObject({
+        received: true,
+        event: 'refund.processed',
+        processed: true,
+        duplicate: false,
+      });
+      expect(refundTx.customerBooking.updateMany).toHaveBeenCalledWith({
+        where: { id: 'bk_1' },
+        data: { refundStatus: 'completed', paymentStatus: 'refunded', refundId: 'rfnd_123' },
+      });
+      expect(refundTx.customerWallet.updateMany).toHaveBeenCalledWith({
+        where: { customerId: 'cust_1', pendingRefunds: { gte: 500 } },
+        data: { pendingRefunds: { decrement: 500 } },
+      });
+    });
+
+    it('never overwrites a completed refund with refund.failed', async () => {
+      process.env.RAZORPAY_WEBHOOK_SECRET = secret;
+      const refundTx = {
+        customerTransaction: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 'tx_ref_1',
+            customerId: 'cust_1',
+            bookingId: 'bk_1',
+            amount: 500,
+            status: 'completed',
+          }),
+          updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        },
+        customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+        customerWallet: { updateMany: jest.fn() },
+      };
+      prisma.$transaction.mockImplementation((cb) => cb(refundTx as any));
+
+      const raw = JSON.stringify({
+        event: 'refund.failed',
+        payload: { refund: { entity: { id: 'rfnd_123', notes: { bookingId: 'bk_1' } } } },
+      });
+      await expect(service.handleWebhook(sign(raw), raw)).resolves.toMatchObject({
+        received: true,
+        event: 'refund.failed',
+        duplicate: true,
+      });
+      expect(refundTx.customerWallet.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('tip payment isolation', () => {
+    it('rejects tip order submitted to booking verifyPayment endpoint', async () => {
+      process.env.RAZORPAY_KEY_SECRET = 'test-only-payment-secret';
+      const sig = crypto
+        .createHmac('sha256', 'test-only-payment-secret')
+        .update('order_tip_1|pay_tip_1')
+        .digest('hex');
+      prisma.customerRazorpayOrder.findUnique.mockResolvedValue({
+        orderId: 'order_tip_1',
+        customerId: 'customer-1',
+        bookingId: 'bk_1',
+        description: 'TIP:ses_1 Gratuity tip',
+        amount: 200,
+        currency: 'INR',
+        status: 'created',
+      });
+      await expect(
+        service.verifyPayment('customer-1', {
+          razorpay_order_id: 'order_tip_1',
+          razorpay_payment_id: 'pay_tip_1',
+          razorpay_signature: sig,
+        }),
+      ).rejects.toThrow('tip order');
+    });
+
+    it('verifies captured tip payment and increments session tipAmount without crediting wallet', async () => {
+      process.env.RAZORPAY_KEY_ID = 'rzp_test_dummy';
+      process.env.RAZORPAY_KEY_SECRET = 'test-only-payment-secret';
+      const sig = crypto
+        .createHmac('sha256', 'test-only-payment-secret')
+        .update('order_tip_2|pay_tip_2')
+        .digest('hex');
+      const tipTx = {
+        customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        customerSession: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+        customerBooking: { updateMany: jest.fn() },
+        customerWallet: { update: jest.fn() },
+        customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn().mockResolvedValue({}) },
+      };
+      prisma.$transaction.mockImplementation((cb: any) => cb(tipTx));
+      prisma.customerRazorpayOrder.findUnique.mockResolvedValue({
+        orderId: 'order_tip_2',
+        customerId: 'customer-1',
+        bookingId: 'bk_1',
+        description: 'TIP:ses_2 Gratuity tip',
+        amount: 200,
+        currency: 'INR',
+        status: 'created',
+        isTestMode: true,
+      });
+      const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          id: 'pay_tip_2',
+          order_id: 'order_tip_2',
+          amount: 20000,
+          currency: 'INR',
+          status: 'captured',
+          captured: true,
+          method: 'upi',
+        }),
+      } as Response);
+      try {
+        const res = await service.verifyTipPayment('customer-1', {
+          razorpay_order_id: 'order_tip_2',
+          razorpay_payment_id: 'pay_tip_2',
+          razorpay_signature: sig,
+        });
+        expect(res.amount).toBe(200);
+        expect(res.isTestMode).toBe(true);
+        expect(tipTx.customerSession.updateMany).toHaveBeenCalledWith({
+          where: { id: 'ses_2', customerId: 'customer-1' },
+          data: { tipAmount: { increment: 200 } },
+        });
+        expect(tipTx.customerWallet.update).not.toHaveBeenCalled();
+        expect(tipTx.customerBooking.updateMany).not.toHaveBeenCalled();
+        expect(tipTx.customerTransaction.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ type: 'tip', amount: 200, isTestMode: true }),
+          }),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 });
