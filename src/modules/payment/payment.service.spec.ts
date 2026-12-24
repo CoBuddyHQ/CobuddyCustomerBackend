@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
@@ -60,7 +61,7 @@ describe('PaymentService security boundaries', () => {
         razorpay_payment_id: 'payment-id',
         razorpay_signature: 'dev_bypass_signature',
       }),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    ).rejects.toBeInstanceOf(ForbiddenException);
     expect(prisma.customerRazorpayOrder.findUnique).not.toHaveBeenCalled();
   });
 
@@ -143,7 +144,7 @@ describe('PaymentService security boundaries', () => {
     });
     expect(tx.customerRazorpayOrder.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { orderId: 'order-id', status: 'created' },
+        where: { orderId: 'order-id', status: { in: ['created', 'failed'] } },
       }),
     );
     expect(tx.customerWallet.update).toHaveBeenCalledWith({
@@ -315,7 +316,7 @@ describe('PaymentService security boundaries', () => {
           paymentStatus: 'pending',
           totalAmount: 100,
         },
-        data: { status: 'confirmed', paymentStatus: 'completed' },
+        data: { status: 'confirmed', paymentStatus: 'completed', paymentMode: 'test' },
       });
       expect(tx.customerTransaction.create).toHaveBeenCalledTimes(1);
       expect(tx.customerTransaction.create).toHaveBeenCalledWith(expect.objectContaining({

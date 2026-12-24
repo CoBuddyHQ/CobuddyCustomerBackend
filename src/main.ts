@@ -76,7 +76,7 @@ async function bootstrap() {
   app.use('/api/v1/payments/checkout', (_req: any, res: any, next: any) => {
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self' https://*.razorpay.com; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; script-src-attr 'unsafe-inline'; frame-src https://*.razorpay.com; connect-src 'self' https://*.razorpay.com; img-src 'self' data: https://*.razorpay.com; style-src 'self' 'unsafe-inline';",
+      "default-src 'self' https://*.razorpay.com; script-src 'self' 'unsafe-inline' https://checkout.razorpay.com; script-src-attr 'unsafe-inline'; frame-src https://*.razorpay.com; connect-src 'self' https://*.razorpay.com; img-src 'self' data: blob: https://*.razorpay.com; font-src 'self' data: https://*.razorpay.com; style-src 'self' 'unsafe-inline';",
     );
     next();
   });

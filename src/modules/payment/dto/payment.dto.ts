@@ -45,10 +45,22 @@ export class VerifyPaymentDto {
   razorpayPaymentId?: string;
 
   @IsOptional()
-  @Matches(/^(?:[a-fA-F0-9]{64}|simulated_signature)$/)
+  @Matches(/^[a-fA-F0-9]{64}$/)
   razorpay_signature?: string;
 
   @IsOptional()
-  @Matches(/^(?:[a-fA-F0-9]{64}|simulated_signature)$/)
+  @Matches(/^[a-fA-F0-9]{64}$/)
   razorpaySignature?: string;
+}
+
+export class MarkOrderFailedDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  code?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(250)
+  description?: string;
 }

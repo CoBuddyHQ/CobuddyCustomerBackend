@@ -20,6 +20,7 @@ import { PaymentService } from './payment.service';
 import {
   CreatePaymentOrderDto,
   CreateWalletTopupDto,
+  MarkOrderFailedDto,
   VerifyPaymentDto,
 } from './dto/payment.dto';
 
@@ -114,6 +115,16 @@ export class PaymentController {
     @Body() body: VerifyPaymentDto,
   ) {
     return this.paymentService.verifyHostedCheckout(orderId, token || '', body);
+  }
+
+  @Post('checkout/:orderId/mark-failed')
+  @ApiOperation({ summary: 'Record failed Razorpay attempt from hosted checkout session' })
+  markHostedCheckoutFailed(
+    @Param('orderId') orderId: string,
+    @Query('token') token: string,
+    @Body() body: MarkOrderFailedDto,
+  ) {
+    return this.paymentService.markHostedCheckoutFailed(orderId, token || '', body);
   }
 
   @Post('add-money/create-order')

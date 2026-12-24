@@ -13,6 +13,8 @@ import type { CustomerRazorpayOrder, Prisma } from '@prisma/client';
 import * as crypto from 'crypto';
 import Razorpay from 'razorpay';
 
+export const TEST_MODE_BANNER = 'TEST MODE – NO REAL CHARGE';
+
 type PaymentVerification = {
   razorpay_order_id?: string;
   razorpayOrderId?: string;
@@ -29,6 +31,9 @@ type CapturedPayment = {
   currency?: unknown;
   status?: unknown;
   captured?: unknown;
+  method?: unknown;
+  error_code?: unknown;
+  error_description?: unknown;
 };
 
 type ProviderOrder = { id: string };
@@ -68,6 +73,44 @@ export class PaymentService {
     private prisma: PrismaService,
     @Optional() private readonly companionClient?: CompanionClientService,
   ) {}
+
+  private getGatewayMode(): {
+    keyId: string;
+    keySecret: string;
+    isTestMode: boolean;
+    mode: 'test' | 'live';
+  } {
+    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!keyId || !keySecret) {
+      throw new ServiceUnavailableException(
+        'Payment gateway is not configured. Configure Razorpay Test Mode credentials on the backend.',
+      );
+    }
+    const isLiveKey = keyId.startsWith('rzp_live_');
+    const isTestKey = keyId.startsWith('rzp_test_');
+    const allowLive =
+      process.env.ALLOW_LIVE_PAYMENTS === 'true' &&
+      process.env.NODE_ENV === 'production';
+
+    if (isLiveKey && !allowLive) {
+      throw new ServiceUnavailableException(
+        'Live Razorpay keys are blocked in Test Mode. Use rzp_test_ credentials.',
+      );
+    }
+    if (!isTestKey && !isLiveKey && process.env.NODE_ENV === 'production') {
+      throw new ServiceUnavailableException(
+        'Invalid Razorpay key prefix configured on the backend.',
+      );
+    }
+    const isTestMode = isTestKey || !isLiveKey;
+    return {
+      keyId,
+      keySecret,
+      isTestMode,
+      mode: isTestMode ? 'test' : 'live',
+    };
+  }
 
   private getCheckoutTokenSecret(): string {
     const secret =
@@ -114,7 +157,9 @@ export class PaymentService {
     }
     const exp = Number(expStr);
     if (!Number.isFinite(exp) || exp < Date.now()) {
-      throw new BadRequestException('Checkout session expired. Return to the app and retry payment.');
+      throw new BadRequestException(
+        'Checkout session expired. Return to the app and retry payment.',
+      );
     }
     const expectedSig = crypto
       .createHmac('sha256', this.getCheckoutTokenSecret())
@@ -123,7 +168,10 @@ export class PaymentService {
     if (
       !/^[a-f0-9]{64}$/i.test(providedSig) ||
       providedSig.length !== expectedSig.length ||
-      !crypto.timingSafeEqual(Buffer.from(providedSig, 'hex'), Buffer.from(expectedSig, 'hex'))
+      !crypto.timingSafeEqual(
+        Buffer.from(providedSig, 'hex'),
+        Buffer.from(expectedSig, 'hex'),
+      )
     ) {
       throw new BadRequestException('Invalid checkout signature.');
     }
@@ -139,14 +187,23 @@ export class PaymentService {
       .replace(/'/g, '&#39;');
   }
 
-  private getRazorpayClient() {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keyId || !keySecret) {
-      throw new ServiceUnavailableException(
-        'Payment gateway is not configured. No payment order was created.',
+  private rejectBypassPayload(orderId: string, signature: string) {
+    const normalizedSig = signature.trim().toLowerCase();
+    if (
+      orderId.startsWith('order_sim_') ||
+      orderId.startsWith('ord_sim_') ||
+      normalizedSig === 'simulated_signature' ||
+      normalizedSig === 'dev_bypass' ||
+      normalizedSig === 'dev_bypass_signature'
+    ) {
+      throw new ForbiddenException(
+        'Direct payment bypass and simulated signatures are disabled. Complete payment via official Razorpay Test Mode Checkout.',
       );
     }
+  }
+
+  private getRazorpayClient() {
+    const { keyId, keySecret } = this.getGatewayMode();
     return new Razorpay({ key_id: keyId, key_secret: keySecret });
   }
 
@@ -203,14 +260,8 @@ export class PaymentService {
   private async confirmCapturedPayment(
     order: CustomerRazorpayOrder,
     paymentId: string,
-  ) {
-    const keyId = process.env.RAZORPAY_KEY_ID;
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keyId || !keySecret) {
-      throw new ServiceUnavailableException(
-        'Payment verification is not configured.',
-      );
-    }
+  ): Promise<{ method?: string }> {
+    const { keyId, keySecret } = this.getGatewayMode();
     let payment: CapturedPayment;
     try {
       const response = await fetch(
@@ -225,38 +276,59 @@ export class PaymentService {
       );
       if (!response.ok) throw new Error('Provider verification failed');
       payment = (await response.json()) as CapturedPayment;
-      if (!payment || typeof payment !== 'object')
+      if (!payment || typeof payment !== 'object') {
         throw new Error('Invalid provider response');
+      }
     } catch {
       throw new ServiceUnavailableException(
         'Payment confirmation is temporarily unavailable. No credit was applied; retry verification.',
       );
     }
     this.validateCapturedPayment(order, paymentId, payment);
+    const method =
+      typeof payment.method === 'string' && payment.method.trim()
+        ? payment.method.trim().toLowerCase().slice(0, 32)
+        : undefined;
+    return { method };
   }
 
-  /** Shared settlement path for checkout and signed capture webhooks. */
+  /** Shared idempotent settlement path for checkout verification and signed webhooks. */
   private async settleCapturedPayment(
     tx: Prisma.TransactionClient,
     order: CustomerRazorpayOrder,
     paymentId: string,
+    paymentMethod?: string,
   ) {
     const claimed = await tx.customerRazorpayOrder.updateMany({
-      where: { orderId: order.orderId, status: 'created' },
-      data: { paymentId, status: 'paid' },
+      where: {
+        orderId: order.orderId,
+        status: { in: ['created', 'failed'] },
+      },
+      data: {
+        paymentId,
+        status: 'paid',
+        ...(paymentMethod ? { paymentMethod } : {}),
+        failureReason: null,
+      },
     });
     if (!claimed.count) {
       const current = await tx.customerRazorpayOrder.findUnique({
         where: { orderId: order.orderId },
       });
-      if (current?.status === 'paid' && current.paymentId === paymentId)
+      if (current?.status === 'paid' && current.paymentId === paymentId) {
         return false;
+      }
       throw new BadRequestException('Payment order is no longer payable.');
     }
+
+    const isTestOrder = Boolean(
+      (order as any).isTestMode ||
+        !(process.env.RAZORPAY_KEY_ID || '').trim().startsWith('rzp_live_'),
+    );
+
     let bookingPaymentLinked = true;
     if (order.bookingId) {
-      // A delayed capture must never reopen a cancelled/completed booking.
-      // The captured funds remain recorded for reconciliation/refund.
+      // Never reopen a cancelled/completed booking on delayed capture.
       const linked = await tx.customerBooking.updateMany({
         where: {
           id: order.bookingId,
@@ -265,7 +337,11 @@ export class PaymentService {
           paymentStatus: 'pending',
           totalAmount: order.amount,
         },
-        data: { paymentStatus: 'completed', status: 'confirmed' },
+        data: {
+          paymentStatus: 'completed',
+          status: 'confirmed',
+          paymentMode: isTestOrder ? 'test' : 'live',
+        },
       });
       bookingPaymentLinked = linked.count === 1;
     } else {
@@ -274,38 +350,111 @@ export class PaymentService {
         data: { balance: { increment: order.amount } },
       });
     }
-    await tx.customerTransaction.create({
-      data: {
-        customerId: order.customerId,
-        bookingId: order.bookingId,
-        type: order.bookingId ? 'session_payment' : 'add_money',
-        amount: order.amount,
-        description: order.bookingId
-          ? 'Captured session payment'
-          : 'Wallet top-up',
-        paymentSource: 'Razorpay',
-        referenceId: paymentId,
-        status: bookingPaymentLinked ? 'completed' : 'pending',
-      },
-    });
+
+    const txType = order.bookingId ? 'session_payment' : 'add_money';
+    const existingTx = await tx.customerTransaction
+      .findFirst?.({
+        where: { referenceId: paymentId, type: txType },
+        select: { id: true },
+      })
+      .catch(() => null);
+
+    if (!existingTx) {
+      await tx.customerTransaction.create({
+        data: {
+          customerId: order.customerId,
+          bookingId: order.bookingId,
+          type: txType,
+          amount: order.amount,
+          description: order.bookingId
+            ? isTestOrder
+              ? '[TEST MODE] Captured session payment (no real charge)'
+              : 'Captured session payment'
+            : isTestOrder
+              ? '[TEST MODE] Wallet top-up (no real charge)'
+              : 'Wallet top-up',
+          paymentSource: isTestOrder ? 'Razorpay (Test Mode)' : 'Razorpay',
+          referenceId: paymentId,
+          isTestMode: isTestOrder,
+          status: bookingPaymentLinked ? 'completed' : 'pending',
+        },
+      });
+    }
     return true;
   }
 
-  private async syncConfirmedBookingDownstream(bookingId: string) {
+  private async syncConfirmedBookingDownstream(
+    bookingId: string,
+    paymentId?: string,
+    isTestOrder = false,
+  ) {
+    let adminPayload: Record<string, any> = {
+      bookingId,
+      status: 'confirmed',
+      paymentStatus: 'completed',
+      ...(paymentId ? { eventId: `pay_verified_${paymentId}` } : {}),
+    };
+
+    try {
+      const fullBooking = await this.prisma.customerBooking.findUnique?.({
+        where: { id: bookingId },
+        include: { customer: { select: { name: true, phone: true } } },
+      });
+      if (fullBooking) {
+        const startTime = fullBooking.date
+          ? new Date(fullBooking.date)
+          : new Date();
+        const durationMins = Math.max(
+          30,
+          Math.round(Number(fullBooking.durationHours || 1) * 60),
+        );
+        const endTime = new Date(startTime.getTime() + durationMins * 60 * 1000);
+        adminPayload = {
+          bookingId: fullBooking.id,
+          bookingRef: fullBooking.bookingRef,
+          customerId: fullBooking.customerId,
+          customerName: fullBooking.customer?.name || 'Customer',
+          customerPhone: fullBooking.customer?.phone || undefined,
+          companionId: fullBooking.companionId,
+          companionName: fullBooking.companionName || 'Companion',
+          cityName: fullBooking.venueCity || undefined,
+          activityName: fullBooking.activityName,
+          venueName: fullBooking.venueName,
+          venueAddress: fullBooking.venueAddress || undefined,
+          venueArea: fullBooking.venueArea || undefined,
+          venueCity: fullBooking.venueCity || undefined,
+          startTime: startTime.toISOString(),
+          endTime: endTime.toISOString(),
+          durationMins,
+          status: 'confirmed',
+          bookingAmount: fullBooking.totalAmount,
+          platformFeeAmount: fullBooking.platformFee,
+          companionNetAmount: fullBooking.baseTotal,
+          paymentStatus: 'completed',
+          eventTimestamp: new Date().toISOString(),
+          ...(paymentId ? { eventId: `pay_verified_${paymentId}` } : {}),
+          ...(isTestOrder ? { cancelReason: '[TEST_MODE_NO_REAL_CHARGE]' } : {}),
+        };
+      }
+    } catch (err: any) {
+      this.logger.warn(
+        `[Payment] Could not enrich Admin sync snapshot for ${bookingId}: ${err?.message || 'unknown'}`,
+      );
+    }
+
     const results = await Promise.allSettled([
-      this.companionClient?.syncBookingToAdmin({
-        bookingId,
-        status: 'confirmed',
-        paymentStatus: 'completed',
-      }),
+      this.companionClient?.syncBookingToAdmin(adminPayload),
       this.companionClient?.syncBookingPaymentStatus(bookingId, 'paid'),
     ]);
     const companionSync = results[1];
     if (companionSync?.status === 'rejected') {
       this.logger.warn(
-        `[Payment] Downstream payment sync rejected for booking ${bookingId}: ${companionSync.reason}`,
+        `[Payment] Downstream payment sync rejected for booking ${bookingId}`,
       );
-    } else if (companionSync?.status === 'fulfilled' && companionSync.value === false) {
+    } else if (
+      companionSync?.status === 'fulfilled' &&
+      companionSync.value === false
+    ) {
       this.logger.warn(
         `[Payment] Downstream payment sync returned false for booking ${bookingId}`,
       );
@@ -318,7 +467,9 @@ export class PaymentService {
       where: { id: order.bookingId, customerId: order.customerId },
       select: { status: true, paymentStatus: true },
     });
-    return booking?.status === 'confirmed' && booking.paymentStatus === 'completed';
+    return (
+      booking?.status === 'confirmed' && booking.paymentStatus === 'completed'
+    );
   }
 
   async createOrder(customerId: string, bookingId: string) {
@@ -339,6 +490,7 @@ export class PaymentService {
       );
     }
     const amountInPaise = Math.round(amount * 100);
+    const { keyId, isTestMode, mode } = this.getGatewayMode();
 
     // Reuse active open order for this booking+amount to prevent duplicate orders on double-tap/reopen.
     if (this.prisma.customerRazorpayOrder?.findFirst) {
@@ -348,61 +500,61 @@ export class PaymentService {
       });
       if (openOrder) {
         if (Math.round(openOrder.amount * 100) === amountInPaise) {
-          const checkoutToken = this.createCheckoutSessionToken(openOrder.orderId, customerId);
+          const checkoutToken = this.createCheckoutSessionToken(
+            openOrder.orderId,
+            customerId,
+          );
           return {
-            keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
+            keyId,
             orderId: openOrder.orderId,
             amount: amountInPaise,
             currency: openOrder.currency || 'INR',
             receipt: openOrder.receipt,
-            description: openOrder.description || `Booking: ${booking.activityName}`,
+            description:
+              openOrder.description || `Booking: ${booking.activityName}`,
             reused: true,
+            isTestMode,
+            mode,
+            testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
             checkoutPath: `/payments/checkout/${encodeURIComponent(openOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
           };
         }
-        // Booking price changed since the previous unpaid order — expire stale order as failed.
+        // Booking price changed since the previous unpaid order — mark stale order failed.
         await this.prisma.customerRazorpayOrder.updateMany?.({
           where: { customerId, bookingId, status: 'created' },
-          data: { status: 'failed' },
+          data: { status: 'failed', failureReason: 'Booking price updated' },
         });
       }
     }
 
     // Provider receipts have a 40-character limit.
     const receipt = `bk_${crypto.randomUUID()}`;
-
-    const allowSimulated = process.env.ALLOW_SIMULATED_PAYMENTS === 'true' && process.env.NODE_ENV !== 'production';
-    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-      if (!allowSimulated) {
-        throw new ServiceUnavailableException(
-          'Payment gateway is not configured. No payment order was created.',
-        );
-      }
-    }
-
     let rzpOrder: ProviderOrder;
-    if (allowSimulated && (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET)) {
-      rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
-    } else {
-      try {
-        rzpOrder = await createProviderOrder(
-          (params) => this.getRazorpayClient().orders.create(params),
-          {
-            amount: amountInPaise,
-            currency: 'INR',
-            receipt,
-            notes: { bookingId, customerId },
+    try {
+      rzpOrder = await createProviderOrder(
+        (params) => this.getRazorpayClient().orders.create(params),
+        {
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            bookingId,
+            bookingRef: booking.bookingRef || '',
+            customerId,
+            paymentMode: mode.toUpperCase(),
           },
-        );
-      } catch (err) {
-        if (err instanceof ServiceUnavailableException) throw err;
-        if (!allowSimulated) throw err;
-        this.logger.warn('Razorpay order creation failed; falling back to simulated order for dev/testing.');
-        rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
-      }
+        },
+      );
+    } catch (err) {
+      if (err instanceof ServiceUnavailableException) throw err;
+      this.logger.warn(
+        `Razorpay order creation failed for booking ${bookingId} (mode=${mode}).`,
+      );
+      throw new ServiceUnavailableException(
+        'Payment gateway rejected order creation. Verify Razorpay Test Mode credentials on the backend.',
+      );
     }
 
-    // Store in DB
     await this.prisma.customerRazorpayOrder.create({
       data: {
         customerId,
@@ -412,76 +564,34 @@ export class PaymentService {
         currency: 'INR',
         receipt,
         status: 'created',
+        isTestMode,
         description: `Booking: ${booking.activityName}`,
       },
     });
 
-    const checkoutToken = this.createCheckoutSessionToken(rzpOrder.id, customerId);
+    const checkoutToken = this.createCheckoutSessionToken(
+      rzpOrder.id,
+      customerId,
+    );
     return {
-      keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
+      keyId,
       orderId: rzpOrder.id,
       amount: amountInPaise,
       currency: 'INR',
       receipt,
       description: `Booking: ${booking.activityName}`,
       reused: false,
+      isTestMode,
+      mode,
+      testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
       checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
     };
   }
 
-  async confirmBookingPayment(customerId: string, bookingId: string) {
-    const allowSimulated =
-      process.env.NODE_ENV !== 'production' &&
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true';
-    if (!allowSimulated) {
-      throw new ForbiddenException(
-        'Direct payment confirmation bypass is disabled unless explicitly enabled for non-production testing (ALLOW_SIMULATED_PAYMENTS=true). Payments must be verified through Razorpay.',
-      );
-    }
-    const booking = await this.prisma.customerBooking.findFirst({
-      where: { id: bookingId, customerId },
-    });
-    if (!booking) throw new NotFoundException('Booking not found');
-    if (booking.paymentStatus === 'completed' && booking.status === 'confirmed') {
-      await this.syncConfirmedBookingDownstream(bookingId);
-      return { success: true, message: 'Booking payment is already completed', bookingStatus: 'confirmed' };
-    }
-    if (booking.status !== 'accepted') {
-      throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
-    }
-
-    const simOrderId = `ord_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-    const simPaymentId = `pay_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
-
-    const order = await this.prisma.customerRazorpayOrder.create({
-      data: {
-        customerId,
-        bookingId,
-        orderId: simOrderId,
-        amount: booking.totalAmount,
-        currency: 'INR',
-        receipt: `bk_${crypto.randomUUID()}`.slice(0, 38),
-        status: 'created',
-        description: `Booking: ${booking.activityName}`,
-      },
-    });
-
-    await this.prisma.$transaction(async (tx) => {
-      await this.settleCapturedPayment(tx, order, simPaymentId);
-    });
-
-    await this.syncConfirmedBookingDownstream(bookingId);
-
-    this.logger.log(`[Payment] Customer ${customerId} completed payment for booking ${bookingId}`);
-
-    return {
-      success: true,
-      orderId: simOrderId,
-      paymentId: simPaymentId,
-      bookingStatus: 'confirmed',
-      paymentStatus: 'completed',
-      message: 'Payment completed successfully. Booking is now confirmed!',
-    };
+  async confirmBookingPayment(_customerId: string, _bookingId: string) {
+    throw new ForbiddenException(
+      'Direct payment confirmation bypass is disabled. Payments must be verified through official Razorpay Checkout.',
+    );
   }
 
   async verifyPayment(customerId: string, body: PaymentVerification) {
@@ -504,49 +614,17 @@ export class PaymentService {
       );
     }
 
-    if (
-      razorpay_order_id.startsWith('order_sim_') ||
-      razorpay_signature === 'simulated_signature' ||
-      razorpay_signature === 'dev_bypass'
-    ) {
-      if (
-        process.env.NODE_ENV === 'production' ||
-        process.env.ALLOW_SIMULATED_PAYMENTS !== 'true'
-      ) {
-        throw new ForbiddenException(
-          'Simulated payments and bypass signatures are disabled unless explicitly enabled for non-production testing.',
-        );
-      }
-      const order = await this.prisma.customerRazorpayOrder.findUnique({
-        where: { orderId: razorpay_order_id },
-      });
-      if (!order) throw new BadRequestException('Payment order not found');
-      if (order.customerId !== customerId) throw new BadRequestException('Unauthorized order');
+    // 1. Block all bypass / simulated signatures unconditionally.
+    this.rejectBypassPayload(razorpay_order_id, razorpay_signature);
 
-      await this.prisma.$transaction(async (tx) => {
-        return this.settleCapturedPayment(tx, order, razorpay_payment_id);
-      });
-
-      if (order.bookingId) {
-        await this.syncConfirmedBookingDownstream(order.bookingId);
-      }
-
-      return {
-        success: true,
-        orderId: razorpay_order_id,
-        paymentId: razorpay_payment_id,
-        bookingStatus: 'confirmed',
-      };
-    }
-
-    // 1. Verify HMAC SHA256 signature using constant-time comparison
+    // 2. Verify HMAC SHA256 signature using constant-time comparison.
     this.assertPaymentSignature(
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature,
     );
 
-    // 2. Find order and verify ownership (IDOR check)
+    // 3. Find order and verify ownership (IDOR check).
     const order = await this.prisma.customerRazorpayOrder.findUnique({
       where: { orderId: razorpay_order_id },
     });
@@ -562,7 +640,12 @@ export class PaymentService {
       );
     }
 
-    // 3. Idempotent check — prevent duplicate processing
+    const isTestOrder = Boolean(
+      (order as any).isTestMode ||
+        !(process.env.RAZORPAY_KEY_ID || '').trim().startsWith('rzp_live_'),
+    );
+
+    // 4. Idempotent replay check — never duplicate confirmation or credit.
     if (order.status === 'paid') {
       if (order.paymentId !== razorpay_payment_id) {
         throw new BadRequestException(
@@ -576,18 +659,33 @@ export class PaymentService {
           : 'Payment was captured; booking confirmation is pending reconciliation.',
         bookingStatus: bookingConfirmed ? 'confirmed' : 'reconciliation_required',
         paymentId: order.paymentId ?? razorpay_payment_id,
+        orderId: order.orderId,
+        isTestMode: isTestOrder,
+        duplicate: true,
       };
     }
 
-    await this.confirmCapturedPayment(order, razorpay_payment_id);
+    // 5. Verify captured status, amount, currency & order ID directly with Razorpay API.
+    const { method } = await this.confirmCapturedPayment(
+      order,
+      razorpay_payment_id,
+    );
 
-    // Signature authentication alone does not prove funds were captured.
     const processed = await this.prisma.$transaction(async (tx) => {
-      return this.settleCapturedPayment(tx, order, razorpay_payment_id);
+      return this.settleCapturedPayment(
+        tx,
+        order,
+        razorpay_payment_id,
+        method,
+      );
     });
     const bookingConfirmed = await this.bookingPaymentConfirmed(order);
     if (bookingConfirmed && order.bookingId) {
-      await this.syncConfirmedBookingDownstream(order.bookingId);
+      await this.syncConfirmedBookingDownstream(
+        order.bookingId,
+        razorpay_payment_id,
+        isTestOrder,
+      );
     }
 
     return {
@@ -598,6 +696,11 @@ export class PaymentService {
           : 'Payment already verified',
       bookingStatus: bookingConfirmed ? 'confirmed' : 'reconciliation_required',
       paymentId: razorpay_payment_id,
+      orderId: order.orderId,
+      paymentMethod: method ?? null,
+      isTestMode: isTestOrder,
+      testModeLabel: isTestOrder ? TEST_MODE_BANNER : null,
+      duplicate: !processed,
     };
   }
 
@@ -611,6 +714,9 @@ export class PaymentService {
         status: true,
         amount: true,
         currency: true,
+        isTestMode: true,
+        paymentMethod: true,
+        failureReason: true,
         createdAt: true,
         updatedAt: true,
       },
@@ -622,7 +728,13 @@ export class PaymentService {
   async getLatestBookingOrder(customerId: string, bookingId: string) {
     const booking = await this.prisma.customerBooking.findFirst({
       where: { id: bookingId, customerId },
-      select: { id: true, status: true, paymentStatus: true, totalAmount: true },
+      select: {
+        id: true,
+        status: true,
+        paymentStatus: true,
+        paymentMode: true,
+        totalAmount: true,
+      },
     });
     if (!booking) throw new NotFoundException('Booking not found');
     const order = this.prisma.customerRazorpayOrder?.findFirst
@@ -636,6 +748,9 @@ export class PaymentService {
             status: true,
             amount: true,
             currency: true,
+            isTestMode: true,
+            paymentMethod: true,
+            failureReason: true,
             createdAt: true,
             updatedAt: true,
           },
@@ -645,46 +760,218 @@ export class PaymentService {
       bookingId: booking.id,
       bookingStatus: booking.status,
       paymentStatus: booking.paymentStatus,
+      paymentMode: booking.paymentMode ?? null,
       totalAmount: booking.totalAmount,
       order: order ?? null,
     };
   }
 
-  async markOrderFailed(customerId: string, orderId: string) {
+  async markOrderFailed(
+    customerId: string,
+    orderId: string,
+    reason?: string,
+  ) {
     const order = await this.prisma.customerRazorpayOrder.findFirst({
       where: { orderId, customerId },
     });
     if (!order) throw new NotFoundException('Order not found');
     if (order.status === 'paid') {
-      return { orderId: order.orderId, status: 'paid', paymentId: order.paymentId };
+      return {
+        orderId: order.orderId,
+        status: 'paid',
+        paymentId: order.paymentId,
+      };
     }
+    const sanitizedReason = reason
+      ? String(reason).replace(/[\r\n]+/g, ' ').trim().slice(0, 250)
+      : 'Payment cancelled or failed by customer';
     if (order.status === 'created') {
       await this.prisma.customerRazorpayOrder.updateMany?.({
         where: { orderId, customerId, status: 'created' },
-        data: { status: 'failed' },
+        data: { status: 'failed', failureReason: sanitizedReason },
       });
     }
-    return { orderId: order.orderId, status: 'failed' };
+    return {
+      orderId: order.orderId,
+      status: 'failed',
+      failureReason: sanitizedReason,
+    };
   }
 
-  async renderHostedCheckoutHtml(orderId: string, token: string): Promise<string> {
+  async markHostedCheckoutFailed(
+    orderId: string,
+    token: string,
+    body?: { code?: string; description?: string },
+  ) {
     const customerId = this.verifyCheckoutSessionToken(orderId, token);
+    const reason = [body?.code, body?.description]
+      .filter(Boolean)
+      .join(': ')
+      .slice(0, 250);
+    return this.markOrderFailed(
+      customerId,
+      orderId,
+      reason || 'Razorpay Checkout reported payment failure',
+    );
+  }
+
+  async renderHostedCheckoutHtml(
+    orderId: string,
+    token: string,
+  ): Promise<string> {
+    const customerId = this.verifyCheckoutSessionToken(orderId, token);
+    const { keyId, isTestMode } = this.getGatewayMode();
     const order = await this.prisma.customerRazorpayOrder.findFirst({
       where: { orderId, customerId },
     });
     if (!order) {
       throw new NotFoundException('Payment order not found.');
     }
+    const orderIsTest = Boolean((order as any).isTestMode || isTestMode);
+    const deepLinkBase = 'cobuddy://payment/result';
+    const backHref = `${deepLinkBase}?orderId=${encodeURIComponent(order.orderId)}&bookingId=${encodeURIComponent(order.bookingId || '')}`;
+
     if (order.status === 'paid') {
-      return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoBuddy Payment Verified</title></head><body style="background:#0B0E17;color:#F8FAFC;font-family:sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24;text-align:center"><div><h2 style="color:#10B981">Payment Verified</h2><p>Order ${this.escapeHtml(order.orderId)} is already paid. Please switch back to the CoBuddy app.</p></div></body></html>`;
+      return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy Payment Verified</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}</style></head><body style="background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;text-align:center"><div style="width:100%;max-width:400px;background:#131929;border:1px solid #10B981;border-radius:18px;padding:24px;overflow-wrap:break-word">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;padding:6px 12px;border-radius:999px;display:inline-block;margin-bottom:12px">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#10B981;margin:8px 0">Payment Verified</h2><p style="color:#CBD5E1;font-size:14px;overflow-wrap:anywhere">Order ${this.escapeHtml(order.orderId)} is already paid.</p><a href="${this.escapeHtml(backHref + '&status=paid')}" style="display:inline-block;margin-top:16px;background:#D4AF37;color:#0B0E17;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:999px">Return to KoBuddy</a></div></body></html>`;
     }
-    const keyId = process.env.RAZORPAY_KEY_ID || '';
+
+    let prefill: { name?: string; contact?: string } = {};
+    try {
+      const cust = await this.prisma.customer?.findUnique?.({
+        where: { id: customerId },
+        select: { name: true, phone: true },
+      });
+      if (cust?.name) prefill.name = cust.name;
+      if (cust?.phone) prefill.contact = cust.phone;
+    } catch {
+      // Optional prefill must not block checkout
+    }
+
     const amountPaise = Math.round(order.amount * 100);
     const verifyPath = `/api/v1/payments/checkout/${encodeURIComponent(order.orderId)}/verify?token=${encodeURIComponent(token)}`;
-    return `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>CoBuddy Secure Checkout</title><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body style="background:#0B0E17;color:#F8FAFC;font-family:sans-serif;padding:24px;text-align:center"><h2 style="color:#D4AF37">CoBuddy Escrow Checkout</h2><p id="status">Opening Razorpay checkout for ₹${this.escapeHtml(order.amount)}...</p><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:12px;padding:12px 20px;font-weight:700" onclick="openCheckout()">Retry Checkout</button><script>var options=${JSON.stringify({ key: keyId, amount: amountPaise, currency: order.currency || 'INR', name: 'CoBuddy', description: order.description || 'CoBuddy Payment', order_id: order.orderId, theme: { color: '#D4AF37' } })};options.handler=function(resp){document.getElementById('status').innerText='Verifying payment with CoBuddy server...';fetch(${JSON.stringify(verifyPath)},{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(resp)}).then(function(r){return r.json().then(function(d){return {ok:r.ok,data:d};});}).then(function(res){if(res.ok){document.getElementById('status').innerText='Payment confirmed! You may return to the CoBuddy app.';}else{document.getElementById('status').innerText='Verification failed: '+(res.data&&res.data.message||'Try again');document.getElementById('retryBtn').style.display='inline-block';}}).catch(function(){document.getElementById('status').innerText='Network error verifying payment. Return to app to check status.';document.getElementById('retryBtn').style.display='inline-block';});};options.modal={ondismiss:function(){document.getElementById('status').innerText='Checkout closed before completion. Tap Retry or return to CoBuddy.';document.getElementById('retryBtn').style.display='inline-block';}};function openCheckout(){if(typeof Razorpay==='undefined'){document.getElementById('status').innerText='Could not load Razorpay Checkout script.';document.getElementById('retryBtn').style.display='inline-block';return;}var rzp=new Razorpay(options);rzp.on('payment.failed',function(e){document.getElementById('status').innerText='Payment failed: '+(e&&e.error&&e.error.description||'Declined');document.getElementById('retryBtn').style.display='inline-block';});rzp.open();}openCheckout();</script></body></html>`;
+    const failPath = `/api/v1/payments/checkout/${encodeURIComponent(order.orderId)}/mark-failed?token=${encodeURIComponent(token)}`;
+
+    const checkoutOptions = {
+      key: keyId,
+      amount: amountPaise,
+      currency: order.currency || 'INR',
+      name: orderIsTest ? 'KoBuddy (TEST MODE)' : 'KoBuddy',
+      description: order.description || 'KoBuddy Session Payment',
+      order_id: order.orderId,
+      prefill,
+      notes: {
+        bookingId: order.bookingId || '',
+        paymentMode: orderIsTest ? 'TEST' : 'LIVE',
+      },
+      method: {
+        upi: true,
+        card: true,
+        netbanking: true,
+        wallet: false,
+        emi: false,
+        paylater: false,
+      },
+      config: {
+        display: {
+          blocks: {
+            supported: {
+              name: 'Supported Payment Methods',
+              instruments: [
+                { method: 'upi' },
+                { method: 'card' },
+                { method: 'netbanking' },
+              ],
+            },
+          },
+          sequence: ['block.supported'],
+          preferences: { show_default_blocks: false },
+        },
+      },
+      theme: { color: '#D4AF37' },
+    };
+
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy ${orderIsTest ? 'Test ' : ''}Checkout</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}body{background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;text-align:center}.card{width:100%;max-width:400px;margin:16px auto;background:#131929;border:1px solid rgba(212,175,55,0.28);border-radius:18px;padding:20px;overflow-wrap:break-word}.status{color:#CBD5E1;font-size:14px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;margin:10px 0}.hints{text-align:left;background:#0F172A;border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px;margin:14px 0;font-size:12px;color:#E2E8F0;line-height:1.6;overflow-wrap:anywhere}.hints code{background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:4px;font-size:11px;word-break:break-all}.actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}</style><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body><div class="card">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;letter-spacing:0.5px;padding:7px 14px;border-radius:999px;display:inline-block;margin-bottom:14px;max-width:100%">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#D4AF37;margin:6px 0;font-size:21px">KoBuddy Secure Checkout</h2><p style="font-size:20px;font-weight:800;margin:8px 0">&#8377;${this.escapeHtml(order.amount)}</p><p id="status" class="status">Opening official Razorpay Checkout...</p>${orderIsTest ? `<div class="hints"><strong>Test Methods (No Real Debit):</strong><br/>&#8226; UPI Success: <code>success@razorpay</code> &middot; Fail: <code>failure@razorpay</code><br/>&#8226; Test Card: <code>4111 1111 1111 1111</code> (any future expiry/CVV)<br/>&#8226; Net Banking: Choose any test bank &rarr; Success/Failure<br/>&#8226; QR scanning is unavailable in Test Mode &mdash; use UPI ID above.</div>` : ''}<div class="actions"><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:999px;padding:12px 20px;font-weight:700;cursor:pointer;font-size:14px" onclick="openCheckout()">Retry Checkout</button><a id="returnBtn" href="${this.escapeHtml(backHref + '&status=returned')}" style="display:inline-block;background:#1E293B;color:#F8FAFC;text-decoration:none;border:1px solid rgba(255,255,255,0.2);border-radius:999px;padding:11px 20px;font-weight:600;font-size:14px">Return to KoBuddy</a></div></div><script>
+var verifying = false;
+var options = ${JSON.stringify(checkoutOptions)};
+var backBase = ${JSON.stringify(backHref)};
+function setStatus(text, color) { var el = document.getElementById('status'); el.innerText = text; if (color) el.style.color = color; }
+function setReturn(status, paymentId) { var btn = document.getElementById('returnBtn'); btn.href = backBase + '&status=' + encodeURIComponent(status) + (paymentId ? '&paymentId=' + encodeURIComponent(paymentId) : ''); }
+options.handler = function(resp) {
+  if (verifying) return;
+  verifying = true;
+  document.getElementById('retryBtn').style.display = 'none';
+  setStatus('Verifying signature and capture status with KoBuddy server...', '#F59E0B');
+  fetch(${JSON.stringify(verifyPath)}, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(resp)
+  }).then(function(r) {
+    return r.json().then(function(d) { return { ok: r.ok, raw: d }; });
+  }).then(function(res) {
+    verifying = false;
+    var payload = (res.raw && res.raw.data && typeof res.raw.data === 'object') ? res.raw.data : (res.raw || {});
+    if (res.ok && payload.bookingStatus === 'confirmed') {
+      setStatus('Payment verified & booking confirmed! (' + (payload.paymentId || '') + ')', '#10B981');
+      setReturn('confirmed', payload.paymentId);
+    } else if (res.ok && payload.bookingStatus === 'reconciliation_required') {
+      setStatus('Payment captured; booking confirmation is pending reconciliation. Please return to KoBuddy.', '#F59E0B');
+      setReturn('reconciliation_required', payload.paymentId);
+    } else if (res.ok) {
+      setStatus('Payment verified! Please return to KoBuddy.', '#10B981');
+      setReturn('paid', payload.paymentId);
+    } else {
+      var msg = (res.raw && res.raw.message) || payload.message || 'Verification rejected';
+      setStatus('Verification failed: ' + msg, '#EF4444');
+      setReturn('failed');
+      document.getElementById('retryBtn').style.display = 'inline-block';
+    }
+  }).catch(function() {
+    verifying = false;
+    setStatus('Network error verifying payment. Do not pay twice — return to KoBuddy to check status.', '#F59E0B');
+    setReturn('network_error');
+    document.getElementById('retryBtn').style.display = 'inline-block';
+  });
+};
+options.modal = {
+  ondismiss: function() {
+    if (verifying) return;
+    setStatus('Checkout closed before payment completed. Tap Retry Checkout or return to KoBuddy.', '#F59E0B');
+    setReturn('cancelled');
+    document.getElementById('retryBtn').style.display = 'inline-block';
+  }
+};
+function openCheckout() {
+  if (typeof Razorpay === 'undefined') {
+    setStatus('Could not load official Razorpay Checkout script. Check internet and tap Retry.', '#EF4444');
+    document.getElementById('retryBtn').style.display = 'inline-block';
+    return;
+  }
+  document.getElementById('retryBtn').style.display = 'none';
+  setStatus('Opening official Razorpay Checkout...', '#CBD5E1');
+  var rzp = new Razorpay(options);
+  rzp.on('payment.failed', function(e) {
+    var errObj = (e && e.error) || {};
+    var desc = errObj.description || 'Payment was declined';
+    setStatus('Payment failed: ' + desc, '#EF4444');
+    setReturn('failed');
+    document.getElementById('retryBtn').style.display = 'inline-block';
+    fetch(${JSON.stringify(failPath)}, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: String(errObj.code || '').slice(0, 64), description: String(desc).slice(0, 250) })
+    }).catch(function() {});
+  });
+  rzp.open();
+}
+openCheckout();
+</script></body></html>`;
   }
 
-  async verifyHostedCheckout(orderId: string, token: string, body: PaymentVerification) {
+  async verifyHostedCheckout(
+    orderId: string,
+    token: string,
+    body: PaymentVerification,
+  ) {
     const customerId = this.verifyCheckoutSessionToken(orderId, token);
     const order = await this.prisma.customerRazorpayOrder.findFirst({
       where: { orderId, customerId },
@@ -695,7 +982,8 @@ export class PaymentService {
     }
     const normalizedBody: PaymentVerification = {
       ...body,
-      razorpay_order_id: body.razorpay_order_id || body.razorpayOrderId || orderId,
+      razorpay_order_id:
+        body.razorpay_order_id || body.razorpayOrderId || orderId,
     };
     if (order.bookingId) {
       return this.verifyPayment(customerId, normalizedBody);
@@ -716,44 +1004,31 @@ export class PaymentService {
     }
     const amountInPaise = Math.round(amount * 100);
     const receipt = `wu_${crypto.randomUUID()}`;
-    const allowSimulated =
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-
-    if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-      if (!allowSimulated) {
-        throw new ServiceUnavailableException(
-          'Payment gateway is unavailable. No top-up order was created.',
-        );
-      }
-    }
+    const { keyId, isTestMode, mode } = this.getGatewayMode();
 
     let rzpOrder: ProviderOrder;
-    if (allowSimulated && (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET)) {
-      rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
-    } else {
-      try {
-        rzpOrder = await createProviderOrder(
-          (params) => this.getRazorpayClient().orders.create(params),
-          {
-            amount: amountInPaise,
-            currency: 'INR',
-            receipt,
-            notes: { customerId, purpose: 'wallet_topup' },
+    try {
+      rzpOrder = await createProviderOrder(
+        (params) => this.getRazorpayClient().orders.create(params),
+        {
+          amount: amountInPaise,
+          currency: 'INR',
+          receipt,
+          notes: {
+            customerId,
+            purpose: 'wallet_topup',
+            paymentMode: mode.toUpperCase(),
           },
-        );
-      } catch (err) {
-        if (err instanceof ServiceUnavailableException) throw err;
-        if (!allowSimulated) {
-          this.logger.warn(
-            'Razorpay wallet top-up order creation failed; no order was stored.',
-          );
-          throw new ServiceUnavailableException(
-            'Payment gateway is unavailable. No top-up order was created.',
-          );
-        }
-        rzpOrder = { id: `order_sim_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}` };
-      }
+        },
+      );
+    } catch (err) {
+      if (err instanceof ServiceUnavailableException) throw err;
+      this.logger.warn(
+        'Razorpay wallet top-up order creation failed; no order was stored.',
+      );
+      throw new ServiceUnavailableException(
+        'Payment gateway is unavailable. No top-up order was created.',
+      );
     }
 
     await this.prisma.customerRazorpayOrder.create({
@@ -764,16 +1039,23 @@ export class PaymentService {
         currency: 'INR',
         receipt,
         status: 'created',
+        isTestMode,
         description: description ?? 'Wallet top-up',
       },
     });
 
-    const checkoutToken = this.createCheckoutSessionToken(rzpOrder.id, customerId);
+    const checkoutToken = this.createCheckoutSessionToken(
+      rzpOrder.id,
+      customerId,
+    );
     return {
-      keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_simulated',
+      keyId,
       orderId: rzpOrder.id,
       amount: amountInPaise,
       currency: 'INR',
+      isTestMode,
+      mode,
+      testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
       checkoutPath: `/payments/checkout/${encodeURIComponent(rzpOrder.id)}?token=${encodeURIComponent(checkoutToken)}`,
     };
   }
@@ -798,51 +1080,7 @@ export class PaymentService {
       );
     }
 
-    if (
-      razorpay_order_id.startsWith('order_sim_') ||
-      razorpay_signature === 'simulated_signature' ||
-      razorpay_signature === 'dev_bypass'
-    ) {
-      if (
-        process.env.NODE_ENV === 'production' ||
-        process.env.ALLOW_SIMULATED_PAYMENTS !== 'true'
-      ) {
-        throw new ForbiddenException(
-          'Simulated payments and bypass signatures are disabled unless explicitly enabled for non-production testing.',
-        );
-      }
-      const order = await this.prisma.customerRazorpayOrder.findUnique({
-        where: { orderId: razorpay_order_id },
-      });
-      if (!order) throw new BadRequestException('Order not found');
-      if (order.customerId !== customerId) {
-        throw new BadRequestException(
-          'Unauthorized: order does not belong to this customer',
-        );
-      }
-      if (order.bookingId) {
-        throw new BadRequestException(
-          'A booking payment cannot be credited to a wallet.',
-        );
-      }
-
-      const processed = await this.prisma.$transaction(async (tx) => {
-        return this.settleCapturedPayment(tx, order, razorpay_payment_id);
-      });
-      const wallet = await this.prisma.customerWallet.findUnique({
-        where: { customerId },
-        select: { balance: true },
-      });
-
-      return {
-        message: processed
-          ? 'Wallet credited successfully'
-          : 'Wallet top-up already verified',
-        amount: order.amount,
-        paymentId: razorpay_payment_id,
-        balance: wallet?.balance,
-      };
-    }
+    this.rejectBypassPayload(razorpay_order_id, razorpay_signature);
 
     this.assertPaymentSignature(
       razorpay_order_id,
@@ -850,7 +1088,6 @@ export class PaymentService {
       razorpay_signature,
     );
 
-    // 2. Find order and enforce ownership (IDOR check)
     const order = await this.prisma.customerRazorpayOrder.findUnique({
       where: { orderId: razorpay_order_id },
     });
@@ -866,7 +1103,6 @@ export class PaymentService {
       );
     }
 
-    // 3. Idempotency check — prevent double top-up
     if (order.status === 'paid') {
       if (order.paymentId !== razorpay_payment_id) {
         throw new BadRequestException(
@@ -877,13 +1113,22 @@ export class PaymentService {
         message: 'Wallet top-up already verified',
         paymentId: order.paymentId ?? razorpay_payment_id,
         amount: order.amount,
+        duplicate: true,
       };
     }
 
-    await this.confirmCapturedPayment(order, razorpay_payment_id);
+    const { method } = await this.confirmCapturedPayment(
+      order,
+      razorpay_payment_id,
+    );
 
     const processed = await this.prisma.$transaction(async (tx) => {
-      return this.settleCapturedPayment(tx, order, razorpay_payment_id);
+      return this.settleCapturedPayment(
+        tx,
+        order,
+        razorpay_payment_id,
+        method,
+      );
     });
 
     return {
@@ -892,6 +1137,8 @@ export class PaymentService {
         : 'Wallet top-up already verified',
       amount: order.amount,
       paymentId: razorpay_payment_id,
+      isTestMode: Boolean((order as any).isTestMode),
+      duplicate: !processed,
     };
   }
 
@@ -927,15 +1174,18 @@ export class PaymentService {
     };
     try {
       payload = JSON.parse(rawBody.toString()) as typeof payload;
-      if (!payload || typeof payload.event !== 'string')
+      if (!payload || typeof payload.event !== 'string') {
         throw new Error('Invalid payload');
+      }
     } catch {
       throw new BadRequestException('Invalid payment webhook payload.');
     }
-    this.logger.log('Authenticated payment webhook received.');
+    this.logger.log(`Authenticated payment webhook received: ${payload.event}`);
 
-    // Handle payment.captured
-    if (payload.event === 'payment.captured') {
+    if (
+      payload.event === 'payment.captured' ||
+      payload.event === 'order.paid'
+    ) {
       const paymentEntity = payload.payload?.payment?.entity;
       const orderId = paymentEntity?.order_id;
       const paymentId = paymentEntity?.id;
@@ -948,8 +1198,9 @@ export class PaymentService {
       const order = await this.prisma.customerRazorpayOrder.findUnique({
         where: { orderId },
       });
-      if (!order)
+      if (!order) {
         return { received: true, event: payload.event, processed: false };
+      }
       this.validateCapturedPayment(order, paymentId, paymentEntity!);
       if (order.status === 'paid') {
         if (order.paymentId !== paymentId) {
@@ -957,19 +1208,54 @@ export class PaymentService {
             'Captured payment does not match the payment already recorded.',
           );
         }
-        return { received: true, event: payload.event, processed: true };
+        return {
+          received: true,
+          event: payload.event,
+          processed: true,
+          duplicate: true,
+        };
       }
 
+      const method =
+        typeof paymentEntity?.method === 'string' && paymentEntity.method.trim()
+          ? paymentEntity.method.trim().toLowerCase().slice(0, 32)
+          : undefined;
       const processed = await this.prisma.$transaction(async (tx) => {
-        return this.settleCapturedPayment(tx, order, paymentId);
+        return this.settleCapturedPayment(tx, order, paymentId, method);
       });
       if (processed && order.bookingId) {
         const bookingConfirmed = await this.bookingPaymentConfirmed(order);
         if (bookingConfirmed) {
-          await this.syncConfirmedBookingDownstream(order.bookingId);
+          await this.syncConfirmedBookingDownstream(
+            order.bookingId,
+            paymentId,
+            Boolean(
+              (order as any).isTestMode ||
+                (process.env.RAZORPAY_KEY_ID || '').startsWith('rzp_test_'),
+            ),
+          );
         }
       }
       return { received: true, event: payload.event, processed };
+    }
+
+    if (payload.event === 'payment.failed') {
+      const paymentEntity = payload.payload?.payment?.entity;
+      const orderId = paymentEntity?.order_id;
+      if (typeof orderId === 'string' && orderId) {
+        const reason = [paymentEntity?.error_code, paymentEntity?.error_description]
+          .filter((x) => typeof x === 'string' && x.trim())
+          .join(': ')
+          .slice(0, 250);
+        await this.prisma.customerRazorpayOrder.updateMany?.({
+          where: { orderId, status: 'created' },
+          data: {
+            status: 'failed',
+            failureReason: reason || 'Payment failed at Razorpay',
+          },
+        });
+      }
+      return { received: true, event: payload.event };
     }
 
     return { received: true, event: payload.event };

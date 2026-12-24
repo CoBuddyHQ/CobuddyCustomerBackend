@@ -200,6 +200,7 @@ model CustomerBooking {
   cancelReason         String?
   declineReason        String?
   paymentStatus        CustomerPaymentStatus   @default(pending)
+  paymentMode          String?
   requestedAt          DateTime                @default(now())
   acceptedAt           DateTime?
   cancelledAt          DateTime?
@@ -270,6 +271,7 @@ model CustomerTransaction {
   description   String
   paymentSource String?
   referenceId   String?
+  isTestMode    Boolean                   @default(false)
   status        CustomerTransactionStatus @default(completed)
   createdAt     DateTime                  @default(now())
   booking       CustomerBooking?          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
@@ -307,8 +309,12 @@ model CustomerRazorpayOrder {
   amount      Float
   currency    String              @default("INR")
   receipt     String?
-  description String?
-  status      RazorpayOrderStatus @default(created)
+  description   String?
+  isTestMode    Boolean             @default(false)
+  paymentMethod String?
+  failureReason String?
+  refundId      String?
+  status        RazorpayOrderStatus @default(created)
   createdAt   DateTime            @default(now())
   updatedAt   DateTime            @updatedAt
   booking     CustomerBooking?    @relation(fields: [bookingId], references: [id], onDelete: Cascade)

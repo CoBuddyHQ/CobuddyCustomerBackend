@@ -71,11 +71,13 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     const created = await service.createOrder('cust-1', 'bk-1');
     expect(prisma.customerRazorpayOrder.updateMany).toHaveBeenCalledWith({
       where: { customerId: 'cust-1', bookingId: 'bk-1', status: 'created' },
-      data: { status: 'failed' },
+      data: { status: 'failed', failureReason: 'Booking price updated' },
     });
     expect(created.orderId).toBe('order_fresh_1200');
     expect(created.reused).toBe(false);
     expect(created.amount).toBe(120000);
+    expect(created.isTestMode).toBe(true);
+    expect(created.testModeLabel).toBe('TEST MODE – NO REAL CHARGE');
   });
 
   it('rejects forged checkout tokens and verifies valid hosted checkout token end-to-end', async () => {
@@ -144,12 +146,180 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
       razorpay_payment_id: 'pay_rzp_1',
       razorpay_signature: sig,
     });
-    expect(verified).toMatchObject({ bookingStatus: 'confirmed', paymentId: 'pay_rzp_1' });
+    expect(verified).toMatchObject({ bookingStatus: 'confirmed', paymentId: 'pay_rzp_1', isTestMode: true });
     expect(companionClient.syncBookingToAdmin).toHaveBeenCalledWith(
-      expect.objectContaining({ bookingId: 'bk-1', status: 'confirmed', paymentStatus: 'completed' }),
+      expect.objectContaining({
+        bookingId: 'bk-1',
+        status: 'confirmed',
+        paymentStatus: 'completed',
+        eventId: 'pay_verified_pay_rzp_1',
+      }),
     );
     expect(companionClient.syncBookingPaymentStatus).toHaveBeenCalledWith('bk-1', 'paid');
     fetchSpy.mockRestore();
+  });
+
+  it('allows retry-after-failure to settle once, rejects duplicate different paymentId, and handles duplicate callback idempotently', async () => {
+    const tx: any = {
+      customerRazorpayOrder: {
+        updateMany: jest.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 }),
+        findUnique: jest.fn().mockResolvedValue({ orderId: 'order_retry_1', status: 'paid', paymentId: 'pay_retry_ok' }),
+      },
+      customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce({
+            orderId: 'order_retry_1',
+            bookingId: 'bk-r1',
+            customerId: 'cust-1',
+            amount: 500,
+            currency: 'INR',
+            isTestMode: true,
+            status: 'failed',
+          })
+          .mockResolvedValueOnce({
+            orderId: 'order_retry_1',
+            bookingId: 'bk-r1',
+            customerId: 'cust-1',
+            amount: 500,
+            currency: 'INR',
+            isTestMode: true,
+            status: 'paid',
+            paymentId: 'pay_retry_ok',
+          })
+          .mockResolvedValueOnce({
+            orderId: 'order_retry_1',
+            bookingId: 'bk-r1',
+            customerId: 'cust-1',
+            amount: 500,
+            currency: 'INR',
+            isTestMode: true,
+            status: 'paid',
+            paymentId: 'pay_retry_ok',
+          }),
+      },
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({ status: 'confirmed', paymentStatus: 'completed' }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        id: 'pay_retry_ok',
+        order_id: 'order_retry_1',
+        amount: 50000,
+        currency: 'INR',
+        status: 'captured',
+        captured: true,
+        method: 'upi',
+      }),
+    } as Response);
+
+    const service = new PaymentService(prisma);
+    const sigOk = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET!)
+      .update('order_retry_1|pay_retry_ok')
+      .digest('hex');
+
+    // First valid capture after previous failure -> settles & tags test mode
+    const settled = await service.verifyPayment('cust-1', {
+      razorpay_order_id: 'order_retry_1',
+      razorpay_payment_id: 'pay_retry_ok',
+      razorpay_signature: sigOk,
+    });
+    expect(settled).toMatchObject({ bookingStatus: 'confirmed', paymentMethod: 'upi', duplicate: false, isTestMode: true });
+    expect(tx.customerBooking.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ paymentMode: 'test', status: 'confirmed', paymentStatus: 'completed' }),
+      }),
+    );
+
+    // Duplicate callback with same paymentId -> idempotent, no extra transaction
+    const replay = await service.verifyPayment('cust-1', {
+      razorpay_order_id: 'order_retry_1',
+      razorpay_payment_id: 'pay_retry_ok',
+      razorpay_signature: sigOk,
+    });
+    expect(replay).toMatchObject({ message: 'Payment already verified', duplicate: true });
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+
+    // Replay with DIFFERENT paymentId -> rejected
+    const sigOther = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET!)
+      .update('order_retry_1|pay_other')
+      .digest('hex');
+    await expect(
+      service.verifyPayment('cust-1', {
+        razorpay_order_id: 'order_retry_1',
+        razorpay_payment_id: 'pay_other',
+        razorpay_signature: sigOther,
+      }),
+    ).rejects.toThrow('different payment');
+    fetchSpy.mockRestore();
+  });
+
+  it('records payment.failed webhook without downgrading paid orders and blocks rzp_live_ keys in Test Mode', async () => {
+    process.env.RAZORPAY_WEBHOOK_SECRET = 'whsec_test_123';
+    const prisma: any = {
+      customerRazorpayOrder: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerBooking: { findFirst: jest.fn() },
+    };
+    const service = new PaymentService(prisma);
+    const body = JSON.stringify({
+      event: 'payment.failed',
+      payload: { payment: { entity: { order_id: 'order_fail_1', error_code: 'BAD_REQUEST_ERROR', error_description: 'Payment declined' } } },
+    });
+    const sig = crypto.createHmac('sha256', process.env.RAZORPAY_WEBHOOK_SECRET).update(body).digest('hex');
+    await expect(service.handleWebhook(sig, body)).resolves.toEqual({ received: true, event: 'payment.failed' });
+    expect(prisma.customerRazorpayOrder.updateMany).toHaveBeenCalledWith({
+      where: { orderId: 'order_fail_1', status: 'created' },
+      data: { status: 'failed', failureReason: 'BAD_REQUEST_ERROR: Payment declined' },
+    });
+
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_blocked';
+    prisma.customerBooking.findFirst.mockResolvedValue({
+      id: 'bk-1',
+      customerId: 'cust-1',
+      status: 'accepted',
+      paymentStatus: 'pending',
+      totalAmount: 500,
+    });
+    await expect(service.createOrder('cust-1', 'bk-1')).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('renders official hosted Razorpay Test Checkout HTML with TEST MODE label, UPI/Card/NetBanking, and ResponseInterceptor unwrap', async () => {
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue({
+          orderId: 'order_html_1',
+          bookingId: 'bk-1',
+          customerId: 'cust-1',
+          amount: 1000,
+          currency: 'INR',
+          isTestMode: true,
+          status: 'created',
+          description: 'Coffee session',
+        }),
+      },
+      customer: { findUnique: jest.fn().mockResolvedValue({ name: 'QA User', phone: '9999999999' }) },
+    };
+    const service = new PaymentService(prisma);
+    const token = service.createCheckoutSessionToken('order_html_1', 'cust-1');
+    const html = await service.renderHostedCheckoutHtml('order_html_1', token);
+    expect(html).toContain('TEST MODE – NO REAL CHARGE');
+    expect(html).toContain('https://checkout.razorpay.com/v1/checkout.js');
+    expect(html).toContain('success@razorpay');
+    expect(html).toContain('netbanking');
+    expect(html).toContain('mark-failed');
+    expect(html).toContain('cobuddy://payment/result');
+    expect(html).toContain('res.raw.data');
   });
 
   it('executes real Razorpay refund on paid booking cancellation and refuses to cancel if provider refund fails', async () => {
@@ -228,7 +398,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     fetchOk.mockRestore();
   });
 
-  it('validates VerifyPaymentDto simulated signatures in non-production and rejects forged signatures', async () => {
+  it('rejects simulated_signature and forged signatures unconditionally in VerifyPaymentDto', async () => {
     const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
     const meta = { type: 'body' as const, metatype: VerifyPaymentDto };
 
@@ -241,10 +411,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
         },
         meta,
       ),
-    ).resolves.toMatchObject({
-      razorpay_order_id: 'order_sim_123456',
-      razorpay_signature: 'simulated_signature',
-    });
+    ).rejects.toBeInstanceOf(BadRequestException);
 
     await expect(
       pipe.transform(
@@ -258,8 +425,9 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it('blocks simulated signatures and direct confirmation bypasses when NODE_ENV is production', async () => {
-    process.env.NODE_ENV = 'production';
+  it('blocks direct confirmation bypasses and simulated signatures even in development/test', async () => {
+    process.env.NODE_ENV = 'development';
+    process.env.ALLOW_SIMULATED_PAYMENTS = 'true';
     const prisma: any = {
       customerBooking: { findFirst: jest.fn() },
       customerRazorpayOrder: { findUnique: jest.fn() },

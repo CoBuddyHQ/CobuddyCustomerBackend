@@ -40,6 +40,11 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
       'CREATE INDEX IF NOT EXISTS "customer_reviews_companionId_isPublic_createdAt_idx" ON "customer_reviews"("companionId", "isPublic", "createdAt");',
       'CREATE INDEX IF NOT EXISTS "customer_reviews_customerId_idx" ON "customer_reviews"("customerId");',
       'CREATE INDEX IF NOT EXISTS "customer_reviews_companionSyncedAt_adminSyncedAt_idx" ON "customer_reviews"("companionSyncedAt", "adminSyncedAt");',
+      'ALTER TABLE "customer_bookings" ADD COLUMN IF NOT EXISTS "paymentMode" TEXT;',
+      'ALTER TABLE "customer_transactions" ADD COLUMN IF NOT EXISTS "isTestMode" BOOLEAN NOT NULL DEFAULT false;',
+      'ALTER TABLE "customer_razorpay_orders" ADD COLUMN IF NOT EXISTS "isTestMode" BOOLEAN NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS "paymentMethod" TEXT, ADD COLUMN IF NOT EXISTS "failureReason" TEXT, ADD COLUMN IF NOT EXISTS "refundId" TEXT;',
+      'CREATE INDEX IF NOT EXISTS "customer_razorpay_orders_bookingId_status_idx" ON "customer_razorpay_orders"("bookingId", "status");',
+      'CREATE INDEX IF NOT EXISTS "customer_transactions_referenceId_type_idx" ON "customer_transactions"("referenceId", "type");',
     ];
     for (const sql of statements) {
       try {

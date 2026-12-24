@@ -221,18 +221,17 @@ export class SystemController {
       return fallback;
     };
 
-    const allowSimulated =
-      process.env.ALLOW_SIMULATED_PAYMENTS === 'true' &&
-      process.env.NODE_ENV !== 'production';
-    const hasRazorpay = Boolean(
-      process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET,
-    );
-    const paymentsEnabled = allowSimulated || hasRazorpay;
+    const keyId = process.env.RAZORPAY_KEY_ID || '';
+    const hasRazorpay = Boolean(keyId && process.env.RAZORPAY_KEY_SECRET);
+    const isTestMode = keyId.startsWith('rzp_test_');
+    const isLiveMode = keyId.startsWith('rzp_live_') && process.env.ALLOW_LIVE_PAYMENTS === 'true' && process.env.NODE_ENV === 'production';
+    const paymentsEnabled = hasRazorpay && (isTestMode || isLiveMode);
     const features = {
-      simulatedPayments: allowSimulated,
+      simulatedPayments: false,
+      testModePayments: isTestMode && hasRazorpay,
       checkoutEnabled: paymentsEnabled,
       walletTopupEnabled: paymentsEnabled,
-      withdrawalsEnabled: allowSimulated,
+      withdrawalsEnabled: false,
       refundsEnabled: paymentsEnabled,
       tipsEnabled: paymentsEnabled,
       sessionExtensionEnabled: paymentsEnabled,
@@ -240,6 +239,8 @@ export class SystemController {
     };
     const adminValues = {
       ...SystemController.buildLiveAdminValues(bundle),
+      paymentMode: isTestMode ? 'test' : isLiveMode ? 'live' : 'unconfigured',
+      testModeLabel: isTestMode ? 'TEST MODE – NO REAL CHARGE' : null,
       features,
     };
 
