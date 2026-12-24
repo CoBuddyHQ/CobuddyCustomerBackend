@@ -121,12 +121,23 @@ export class LivenessSessionService {
   } {
     const url = process.env.FACE_MATCH_SERVICE_URL?.trim();
     const isProd = process.env.NODE_ENV === 'production';
-    const isSandbox =
-      !isProd || process.env.FACE_MATCH_ENV?.trim().toLowerCase() === 'sandbox';
     if (url) {
+      const isSandbox =
+        !isProd || process.env.FACE_MATCH_ENV?.trim().toLowerCase() === 'sandbox';
       return {
         configured: true,
         provider: process.env.LIVENESS_PROVIDER?.trim() || 'face_service',
+        isSandbox,
+      };
+    }
+    const cfId = process.env.CASHFREE_SECURE_ID_CLIENT_ID?.trim();
+    const cfSecret = process.env.CASHFREE_SECURE_ID_CLIENT_SECRET?.trim();
+    const cfBase = process.env.CASHFREE_SECURE_ID_BASE_URL?.trim();
+    if (cfId && cfSecret && cfBase) {
+      const isSandbox = !isProd || /sandbox\.cashfree\.com/i.test(cfBase);
+      return {
+        configured: true,
+        provider: 'cashfree_face_liveness',
         isSandbox,
       };
     }

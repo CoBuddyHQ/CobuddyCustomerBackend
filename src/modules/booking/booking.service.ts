@@ -438,6 +438,40 @@ export class BookingService {
       !customerRecord ||
       String(customerRecord.kycStatus || '').toLowerCase() !== 'verified'
     ) {
+      try {
+        const recentKycNotif = await this.prisma.customerNotification?.findFirst?.({
+          where: {
+            customerId,
+            category: 'kyc',
+            isRead: false,
+            createdAt: { gte: new Date(Date.now() - 10 * 60 * 1000) },
+          },
+          select: { id: true },
+        });
+        if (!recentKycNotif && this.prisma.customerNotification?.create) {
+          await this.prisma.customerNotification.create({
+            data: {
+              customerId,
+              title: 'KYC Verification Required',
+              description:
+                'Complete your identity verification via DigiLocker or ID photo upload to send booking requests.',
+              category: 'kyc',
+              icon: 'shield-check-outline',
+              stack: 'KYCStack',
+              route: 'KYCIntroScreen',
+            },
+          });
+          await this.fcmService?.sendToCustomer?.(customerId, {
+            title: 'KYC Verification Required',
+            body: 'Complete your identity verification to book a companion.',
+            category: 'kyc',
+            stack: 'KYCStack',
+            route: 'KYCIntroScreen',
+          } as any).catch?.(() => {});
+        }
+      } catch (err: any) {
+        this.logger.warn(`KYC-required notification skipped: ${err?.message || 'unknown error'}`);
+      }
       throw new ForbiddenException({
         message: 'Complete KYC verification before booking a companion.',
         code: 'KYC_REQUIRED',

@@ -4,6 +4,7 @@ import {
   computeVerifiedAgeEligibility,
   generateRandomizedLivenessChallenges,
 } from './liveness-session.service';
+import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
 
 describe('Customer LivenessSessionService', () => {
   const svc = new LivenessSessionService();
@@ -65,5 +66,51 @@ describe('Customer LivenessSessionService', () => {
       eligible18Plus: null,
       source: 'unavailable',
     });
+  });
+
+  it('Cashfree Face Liveness enforces spoof rejection and strict sandbox isolation', async () => {
+    const origEnv = { ...process.env };
+    const origFetch = global.fetch;
+    const cf = new CashfreeDigiLockerService();
+    const img = Buffer.from('fake-jpeg-bytes');
+    try {
+      // Unconfigured returns honest manual_review_required
+      delete process.env.CASHFREE_SECURE_ID_CLIENT_ID;
+      const off = await cf.verifyFaceLiveness('cb_lv_1', img);
+      expect(off.configured).toBe(false);
+      expect(off.status).toBe('manual_review_required');
+
+      // Sandbox SUCCESS must NEVER return verified
+      process.env.CASHFREE_SECURE_ID_CLIENT_ID = 'test_id';
+      process.env.CASHFREE_SECURE_ID_CLIENT_SECRET = 'test_sec';
+      process.env.CASHFREE_SECURE_ID_BASE_URL = 'https://sandbox.cashfree.com/verification';
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: 'SUCCESS', liveness: true, liveness_score: 0.99 }),
+      }) as any;
+      const sb = await cf.verifyFaceLiveness('cb_lv_2', img);
+      expect(sb.isSandbox).toBe(true);
+      expect(sb.status).toBe('manual_review_required');
+
+      // Spoof / replay rejection triggers retake_required
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: 'REAL_FACE_NOT_DETECTED', liveness: false, liveness_score: 0.1 }),
+      }) as any;
+      const spoof = await cf.verifyFaceLiveness('4444_test', img);
+      expect(spoof.status).toBe('retake_required');
+      expect(spoof.isLive).toBe(false);
+
+      // Multiple faces triggers retake_required
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: 'MULTIPLE_FACES_DETECTED', liveness: false }),
+      }) as any;
+      const multi = await cf.verifyFaceLiveness('2222_test', img);
+      expect(multi.status).toBe('retake_required');
+    } finally {
+      process.env = origEnv;
+      global.fetch = origFetch;
+    }
   });
 });

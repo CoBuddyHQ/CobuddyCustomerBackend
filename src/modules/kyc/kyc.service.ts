@@ -1,5 +1,7 @@
 import { Injectable, BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
+import { readFileSync, existsSync } from 'fs';
+import { basename, join } from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
@@ -577,6 +579,7 @@ export class KycService {
     let message =
       'Selfie received and bound to this verification session. No automated anti-spoofing provider is configured, so it is queued for manual review.';
     let provider = 'manual_review';
+    let effectiveSandbox = session.isSandbox;
 
     if (faceServiceUrl) {
       try {
@@ -623,6 +626,26 @@ export class KycService {
       } catch {
         this.logger.warn('Customer liveness provider request failed; queued for manual review.');
       }
+    } else if (this.cashfreeDigiLocker?.hasConfig?.()) {
+      const safeFile = basename(selfieUrl);
+      const localPath = join(process.cwd(), 'uploads', 'kyc', 'selfies', safeFile);
+      if (/^[a-f0-9-]{36}\.(jpe?g|jfif|png|webp)$/i.test(safeFile) && existsSync(localPath)) {
+        const imageBytes = readFileSync(localPath);
+        const cfRes = await this.cashfreeDigiLocker.verifyFaceLiveness(
+          `cb_lv_${session.sessionId.replace(/-/g, '').slice(0, 24)}`,
+          imageBytes,
+          safeFile.endsWith('.png') ? 'image/png' : safeFile.endsWith('.webp') ? 'image/webp' : 'image/jpeg',
+          safeFile,
+        );
+        provider = cfRes.provider;
+        isLive = cfRes.isLive;
+        effectiveSandbox = session.isSandbox || cfRes.isSandbox;
+        livenessStatus =
+          cfRes.status === 'verified' && effectiveSandbox
+            ? 'manual_review_required'
+            : cfRes.status;
+        message = cfRes.message;
+      }
     }
 
     const adminSynced = await this.syncToAdmin(customerId).catch(() => false);
@@ -632,8 +655,8 @@ export class KycService {
       selfieReceived: true,
       status: livenessStatus,
       isLive,
-      isSandbox: session.isSandbox,
-      sandboxResultOnly: session.isSandbox,
+      isSandbox: effectiveSandbox,
+      sandboxResultOnly: effectiveSandbox,
       kycApproved: false,
       provider,
       challengesIssued: session.challenges,
