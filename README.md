@@ -1,4 +1,4 @@
-﻿# CoBuddy Customer Backend — Enterprise NestJS & PostgreSQL Service
+# CoBuddy Customer Backend — Enterprise NestJS & PostgreSQL Service
 
 [![NestJS Version](https://img.shields.io/badge/NestJS-11.0.0-E0234E?style=flat-square&logo=nestjs)](https://nestjs.com/)
 [![Prisma ORM](https://img.shields.io/badge/Prisma-7.9.1-2D3748?style=flat-square&logo=prisma)](https://www.prisma.io/)
@@ -444,7 +444,15 @@ npm run lint
 
 ---
 
-## 20. December 24, 2026 (Released) — Booking-Only CoBuddy Credits & Explicit Refund Methods
+## 20. December 25, 2026 (Batch 7 Deployed) — Cashfree Face Liveness/Match & Booking KYC Notification
+
+* **Deployed**: Commit `ceb1673`, Azure deploy `51656971307` (**success**, `/health` HTTP `200`). Published APKs: [Customer v1.0.54](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.54) (run `51656994577`, ARM64 `56.39 MB` / x86_64 `61.82 MB` / Universal `162.29 MB`) · [Companion v1.0.115](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.115) (run `51660167360`, ARM64 `58.00 MB` / x86_64 `63.27 MB` / Universal `165.63 MB`).
+* **Cashfree Face Liveness & Match (`cashfree-digilocker.service.ts`, `liveness-session.service.ts`, `kyc.service.ts`)**: Wired `POST /face-liveness` and `POST /face-match` behind existing `CASHFREE_SECURE_ID_*` credentials when `FACE_MATCH_SERVICE_URL` is unset. Rejects `MULTIPLE_FACES_DETECTED`, `FACE_NOT_DETECTED`, and `REAL_FACE_NOT_DETECTED` spoofs (`retake_required`); keeps `sandbox.cashfree.com` strictly `manual_review_required` (`sandboxResultOnly: true`, never approves live KYC); calculates 18+ age strictly from verified DOB; reads uploaded selfies with `basename()` + UUID validation (zero raw image/token logging).
+* **Booking KYC Notification (`booking.service.ts`)**: Deduplicated (10-min) `customerNotification` (`category: 'kyc'`, deep link to `KYCStack`) + FCM push when `createBooking()` rejects with `403 KYC_REQUIRED`.
+
+---
+
+## 21. December 24, 2026 (Released) — Booking-Only CoBuddy Credits & Explicit Refund Methods
 
 * **Schema & Additive Migration (`prisma/schema.prisma`, `prisma/migrations/20261224221500_customer_credits_and_refund_methods`, `prisma.service.ts`)**: Added `CustomerWallet.{paidCredits, promoCredits, testCredits}`, `CustomerTransaction.creditBucket`, and `CustomerBooking.{creditPaidAmount, creditPaidBucket, refundMethod, refundStatus, refundAmount, refundId, refundConsentAt}` with `IF NOT EXISTS` guards.
 * **Server-Side Withdrawal Disablement (`wallet.service.ts`, `wallet.controller.ts`, `system.controller.ts`)**: Customer `withdrawMoney`, `addBankAccount`, and `addPaymentMethod('bank_account')` unconditionally throw `403 Forbidden` in every environment (even when simulated payments are enabled); `getWithdrawalMethods()` returns `[]`. Added atomic `POST /api/v1/wallet/pay-booking` with strict `test`/`live` bucket isolation, `accepted`-status check, and downstream Companion/Admin payment sync (`[TEST_MODE_NO_REAL_CHARGE]` marker for test credits).
