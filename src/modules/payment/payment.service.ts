@@ -303,6 +303,93 @@ export class PaymentService {
     return { method };
   }
 
+  /**
+   * Read-only provider check before retrying or replacing an order.
+   * If Razorpay already holds a captured payment matching this order, settle it atomically
+   * and report alreadyPaid=true so no duplicate payable order is ever issued.
+   */
+  private async reconcileOrderPaymentsWithProvider(
+    order: CustomerRazorpayOrder,
+    options: { failClosedOnError?: boolean } = {},
+  ): Promise<{ alreadyPaid: boolean; paymentId?: string }> {
+    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!keyId || !keySecret) {
+      if (options.failClosedOnError) {
+        throw new ServiceUnavailableException(
+          'Payment provider credentials are unavailable. Cannot verify previous attempt before retry.',
+        );
+      }
+      return { alreadyPaid: false };
+    }
+    let items: CapturedPayment[] = [];
+    try {
+      const response = await fetch(
+        `https://api.razorpay.com/v1/orders/${encodeURIComponent(order.orderId)}/payments`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`,
+          },
+          signal: AbortSignal.timeout(8000),
+          redirect: 'error',
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`Provider returned HTTP ${response.status}`);
+      }
+      const data = (await response.json()) as { items?: CapturedPayment[] };
+      items = Array.isArray(data?.items) ? data.items : [];
+    } catch {
+      if (options.failClosedOnError) {
+        throw new ServiceUnavailableException(
+          'Could not verify previous payment status with Razorpay. Please retry in a moment to avoid duplicate charge.',
+        );
+      }
+      return { alreadyPaid: false };
+    }
+
+    const expectedAmountPaise = Math.round(order.amount * 100);
+    const captured = items.find(
+      (p) =>
+        p &&
+        typeof p.id === 'string' &&
+        p.order_id === order.orderId &&
+        p.status === 'captured' &&
+        p.captured === true &&
+        p.amount === expectedAmountPaise &&
+        p.currency === order.currency,
+    );
+    if (!captured || typeof captured.id !== 'string') {
+      return { alreadyPaid: false };
+    }
+
+    const method =
+      typeof captured.method === 'string' && captured.method.trim()
+        ? captured.method.trim().toLowerCase().slice(0, 32)
+        : undefined;
+    const processed = await this.prisma.$transaction(async (tx) => {
+      return this.settleCapturedPayment(tx, order, captured.id as string, method);
+    });
+    if (processed && order.bookingId) {
+      const extMatch = /^EXT:([^:\s]+)/.exec(String((order as any).description || ''));
+      if (extMatch?.[1] && this.sessionExtensionService) {
+        await this.sessionExtensionService
+          .syncPaidExtensionDownstream(extMatch[1])
+          .catch(() => {});
+      } else {
+        const bookingConfirmed = await this.bookingPaymentConfirmed(order);
+        if (bookingConfirmed) {
+          await this.syncConfirmedBookingDownstream(
+            order.bookingId,
+            captured.id,
+            Boolean((order as any).isTestMode || keyId.startsWith('rzp_test_')),
+          );
+        }
+      }
+    }
+    return { alreadyPaid: true, paymentId: captured.id };
+  }
+
   /** Shared idempotent settlement path for checkout verification and signed webhooks. */
   private async settleCapturedPayment(
     tx: Prisma.TransactionClient,
@@ -1325,6 +1412,16 @@ openCheckout();
         if (existingExtOrder.status === 'paid') {
           throw new ConflictException(
             'This session extension has already been paid. Refresh status before retrying.',
+          );
+        }
+        // Verify provider status before reusing or replacing a prior attempt.
+        const reconciled = await this.reconcileOrderPaymentsWithProvider(
+          existingExtOrder,
+          { failClosedOnError: existingExtOrder.status === 'failed' },
+        );
+        if (reconciled.alreadyPaid) {
+          throw new ConflictException(
+            'Payment for this session extension was already captured on Razorpay. Refreshing status.',
           );
         }
         if (existingExtOrder.status === 'created') {

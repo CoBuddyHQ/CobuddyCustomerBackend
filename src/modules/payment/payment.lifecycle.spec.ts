@@ -563,4 +563,72 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(html).toContain('Session extension payment verified!');
     expect(html).toContain('Chrome/standard browser');
   });
+
+  it('checks Razorpay provider payments before replacing a failed extension order (prevents duplicate charge)', async () => {
+    const failedOrder = {
+      orderId: 'order_ext_failed_1',
+      bookingId: 'bk-1',
+      customerId: 'cust-1',
+      amount: 665,
+      currency: 'INR',
+      status: 'failed',
+      isTestMode: true,
+      description: 'EXT:ext-77 Session extension (+30 min)',
+    };
+    const tx: any = {
+      customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn() },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue(failedOrder),
+        create: jest.fn(),
+        updateMany: jest.fn(),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const extService: any = {
+      settlePaidExtensionInTx: jest.fn().mockResolvedValue({ applied: true, extensionId: 'ext-77', bookingId: 'bk-1' }),
+      syncPaidExtensionDownstream: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PaymentService(prisma, undefined, extService);
+
+    // 1. Provider unreachable -> fail closed with ServiceUnavailableException (no blind replacement order)
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('network down'));
+    await expect(
+      service.createExtensionOrder('cust-1', 'ext-77', 665, 'bk-1', 'EXT:ext-77 Session extension (+30 min)'),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+
+    // 2. Provider already captured -> settle atomically & throw ConflictException (no second order)
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: [
+          {
+            id: 'pay_ext_cap_77',
+            order_id: 'order_ext_failed_1',
+            status: 'captured',
+            captured: true,
+            amount: 66500,
+            currency: 'INR',
+            method: 'netbanking',
+          },
+        ],
+      }),
+    } as any);
+    await expect(
+      service.createExtensionOrder('cust-1', 'ext-77', 665, 'bk-1', 'EXT:ext-77 Session extension (+30 min)'),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(extService.settlePaidExtensionInTx).toHaveBeenCalledWith(
+      tx,
+      'ext-77',
+      'cust-1',
+      'order_ext_failed_1',
+      'pay_ext_cap_77',
+      'netbanking',
+    );
+    expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
+  });
 });
