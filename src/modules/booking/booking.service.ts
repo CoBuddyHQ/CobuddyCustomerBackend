@@ -1282,9 +1282,23 @@ export class BookingService {
       })
         .then((syncPayload) => this.companionClient?.syncBookingToAdmin(syncPayload))
         .catch(() => {});
-      this.companionClient
-        .cancelBookingRequest?.(bookingId, dto.reason)
-        ?.catch(() => {});
+      const syncCancelWithRetry = async () => {
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          try {
+            await this.companionClient?.cancelBookingRequest?.(bookingId, dto.reason);
+            return;
+          } catch (err) {
+            if (attempt >= 2) {
+              this.logger?.warn?.(
+                `Companion cancel sync failed for booking ${bookingId} after ${attempt} attempts: ${err instanceof Error ? err.message : 'unknown error'}`,
+              );
+            } else {
+              await new Promise((resolve) => setTimeout(resolve, 250));
+            }
+          }
+        }
+      };
+      await syncCancelWithRetry();
       if (actualRefundAmount > 0 && refundStatusValue === 'completed') {
         this.companionClient
           .syncBookingPaymentStatus?.(bookingId, 'refunded')

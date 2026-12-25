@@ -42,6 +42,26 @@ export class HttpExceptionFilter implements ExceptionFilter {
       this.logger.warn(`[HTTP WARN ${status}] [${requestId}] ${method} ${requestPath}`);
     }
 
+    const rawSafeMessage =
+      status === HttpStatus.SERVICE_UNAVAILABLE &&
+      typeof (errorBody as any)?.message === 'string'
+        ? (errorBody as any).message.trim()
+        : '';
+    const isSensitive503 =
+      !rawSafeMessage ||
+      rawSafeMessage.length > 240 ||
+      /prisma|select |insert |update |delete |foreign key|unique constraint|jwt|secret|stack|password|token|database|redis|econn|api[_-]?key|cfsk_|rzp_test_|rzp_live_/i.test(
+        rawSafeMessage,
+      );
+    const clientPayload =
+      status === HttpStatus.SERVICE_UNAVAILABLE && !isSensitive503
+        ? { message: rawSafeMessage }
+        : status >= 500
+          ? { message: 'Internal server error' }
+          : typeof errorBody === 'object'
+            ? errorBody
+            : { message: errorBody };
+
     if (response.headersSent) {
       return;
     }
@@ -52,11 +72,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
       timestamp: new Date().toISOString(),
       path: requestPath,
       requestId,
-      ...(status >= 500
-        ? { message: 'Internal server error' }
-        : typeof errorBody === 'object'
-          ? errorBody
-          : { message: errorBody }),
+      ...clientPayload,
     });
   }
 }

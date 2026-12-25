@@ -585,13 +585,26 @@ export class PaymentService {
           },
         },
       );
-    } catch (err) {
+    } catch (err: any) {
       if (err instanceof ServiceUnavailableException) throw err;
+      const errStatus = Number(err?.statusCode || err?.response?.status || 0);
+      const rawDesc =
+        typeof err?.error?.description === 'string'
+          ? err.error.description.trim()
+          : '';
+      const safeDesc =
+        rawDesc &&
+        rawDesc.length <= 160 &&
+        !/key_secret|rzp_test_|rzp_live_|secret|token|password/i.test(rawDesc)
+          ? rawDesc
+          : '';
       this.logger.warn(
-        `Razorpay order creation failed for booking ${bookingId} (mode=${mode}).`,
+        `Razorpay order creation failed for booking ${bookingId} (mode=${mode}, status=${errStatus || 'unknown'}).`,
       );
       throw new ServiceUnavailableException(
-        'Payment gateway rejected order creation. Verify Razorpay Test Mode credentials on the backend.',
+        safeDesc
+          ? `Payment gateway rejected order creation: ${safeDesc}`
+          : 'Payment gateway rejected order creation. Verify Razorpay Test Mode credentials on the backend.',
       );
     }
 
