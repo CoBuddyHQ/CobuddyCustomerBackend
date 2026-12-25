@@ -372,11 +372,16 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
         findFirst: jest.fn().mockResolvedValue(bookingRecord),
       },
       customerRazorpayOrder: {
-        findFirst: jest.fn().mockResolvedValue({
-          orderId: 'order_rzp_paid',
-          paymentId: 'pay_rzp_paid',
-          status: 'paid',
-        }),
+        findMany: jest.fn().mockResolvedValue([
+          {
+            orderId: 'order_rzp_paid',
+            paymentId: 'pay_rzp_paid',
+            amount: 1000,
+            isTestMode: true,
+            status: 'paid',
+            createdAt: new Date(1000),
+          },
+        ]),
       },
       $transaction: jest.fn(async (cb: any) => cb(tx)),
     };
@@ -388,7 +393,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
 
     const bookingService = new BookingService(prisma, companionClient);
 
-    // Provider error -> record cancelled + refundStatus pending_retry (NO fake refund ID or refunded status)
+    // Provider lookup error -> record cancelled + refundStatus pending_retry (NO POST, NO fake refund ID or refunded status)
     const fetchFail = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
       ok: false,
       status: 502,
@@ -398,15 +403,22 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(pendingRes.cancellationSummary.refundStatus).toBe('pending_retry');
     expect(pendingRes.cancellationSummary.refundId).toBeNull();
     expect(pendingRes.cancellationSummary.refundRetryable).toBe(true);
+    expect(fetchFail).toHaveBeenCalledTimes(1);
     expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
     tx.customerTransaction.create.mockClear();
     fetchFail.mockRestore();
 
-    // Provider returns refund id -> cancel + record Razorpay refund without inflating wallet
-    const fetchOk = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ id: 'rfnd_rzp_999' }),
-    } as Response);
+    // Provider lookup empty + POST returns refund id -> cancel + record Razorpay refund without inflating wallet
+    const fetchOk = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ items: [] }),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'rfnd_rzp_999', status: 'pending', amount: 100000, payment_id: 'pay_rzp_paid', currency: 'INR' }),
+      } as Response);
     const res = await bookingService.cancelBooking('cust-1', 'bk-paid', { reason: 'Change of plans' } as any);
     expect(res.cancellationSummary.refundAmount).toBe(1000);
     expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
@@ -1082,6 +1094,121 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(html).toContain('sandbox-qa@example.com');
     expect(html).not.toContain('8435892398');
     expect(html).not.toContain('priv@example.com');
+  });
+
+  it('reconcilePendingRefunds retries safely when lookup returns HTTP 200 empty, defers on error, and counts pending [REFUND REQUIRED]', async () => {
+    const pendingBooking = {
+      id: 'bk-rretry-1',
+      customerId: 'cust-1',
+      status: 'cancelled',
+      paymentStatus: 'completed',
+      paymentMode: 'test',
+      refundMethod: 'original_payment',
+      refundStatus: 'pending_retry',
+      refundAmount: 2394,
+      refundId: null,
+    };
+    const tx: any = {
+      customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'tx-r1', customerId: 'cust-1', amount: 2394, status: 'pending' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerWallet: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    const prisma: any = {
+      customerBooking: { findMany: jest.fn().mockResolvedValue([pendingBooking]) },
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue({
+          orderId: 'order_r1',
+          paymentId: 'pay_r1',
+          amount: 3192,
+          isTestMode: true,
+        }),
+      },
+      customerTransaction: { count: jest.fn().mockResolvedValue(2) },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const companionClient: any = { syncBookingPaymentStatus: jest.fn().mockResolvedValue(true) };
+    const service = new PaymentService(prisma, companionClient);
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+
+    try {
+      // Case 1: Lookup returns HTTP 500 -> MUST defer without calling POST refund
+      fetchSpy.mockResolvedValueOnce({ ok: false, status: 500 } as any);
+      const resDeferred = await service.reconcilePendingRefunds();
+      expect(resDeferred).toEqual({ checked: 1, settled: 0, failed: 0 });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(tx.customerBooking.updateMany).not.toHaveBeenCalled();
+
+      // Case 2: Lookup returns HTTP 200 empty -> safely POSTs with idempotency header & settles processed refund atomically
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) } as any)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            id: 'rfnd_auto_1',
+            status: 'processed',
+            amount: 239400,
+            payment_id: 'pay_r1',
+            currency: 'INR',
+          }),
+        } as any);
+      const resOk = await service.reconcilePendingRefunds();
+      expect(resOk).toEqual({ checked: 1, settled: 1, failed: 0 });
+      expect(fetchSpy).toHaveBeenNthCalledWith(
+        2,
+        'https://api.razorpay.com/v1/payments/pay_r1/refund',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({ 'X-Razorpay-Idempotency': expect.stringMatching(/^idem_ref_/) }),
+        }),
+      );
+      expect(tx.customerWallet.updateMany).toHaveBeenCalledWith({
+        where: { customerId: 'cust-1', pendingRefunds: { gte: 2394 } },
+        data: { pendingRefunds: { decrement: 2394 } },
+      });
+      expect(companionClient.syncBookingPaymentStatus).toHaveBeenCalledWith('bk-rretry-1', 'refunded');
+      expect(prisma.customerTransaction.count).toHaveBeenCalledWith({
+        where: {
+          description: { contains: '[REFUND REQUIRED]' },
+          status: { in: ['pending', 'completed'] },
+        },
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('rejects refund.processed webhooks with mismatched refund amount against ledger', async () => {
+    process.env.RAZORPAY_WEBHOOK_SECRET = 'whsec_test_refund';
+    const tx: any = {
+      customerTransaction: {
+        findFirst: jest.fn().mockResolvedValue({ id: 'tx-rf', bookingId: 'bk-rf', customerId: 'cust-1', amount: 2394, status: 'pending' }),
+        updateMany: jest.fn(),
+      },
+      customerBooking: { updateMany: jest.fn() },
+      customerWallet: { updateMany: jest.fn() },
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue({ orderId: 'o-rf', bookingId: 'bk-rf', amount: 3192, isTestMode: true }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const rawBody = JSON.stringify({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: { id: 'rfnd_bad_amt', payment_id: 'pay_rf', amount: 100000, notes: { bookingId: 'bk-rf' } },
+        },
+      },
+    });
+    const sig = crypto.createHmac('sha256', 'whsec_test_refund').update(rawBody).digest('hex');
+    const service = new PaymentService(prisma);
+    await expect(service.handleWebhook(sig, rawBody)).rejects.toBeInstanceOf(BadRequestException);
+    expect(tx.customerBooking.updateMany).not.toHaveBeenCalled();
   });
 
 });

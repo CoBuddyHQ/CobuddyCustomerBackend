@@ -202,6 +202,20 @@ export class CancelBookingDto {
   @IsOptional()
   @IsBoolean()
   refundCreditConsent?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'Optional ISO expiry from the server-calculated refund quote shown to the customer.',
+  })
+  @IsOptional()
+  @IsDateString()
+  expectedQuoteExpiresAt?: string;
+
+  @ApiPropertyOptional({
+    description: 'Optional policy version from the server-calculated refund quote shown to the customer.',
+  })
+  @IsOptional()
+  @IsString()
+  expectedPolicyVersion?: string;
 }
 
 export class DisputeBookingDto {
