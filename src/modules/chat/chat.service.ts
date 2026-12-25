@@ -48,6 +48,37 @@ function formatClientMessage(msg: any) {
   };
 }
 
+const ACTIVE_PAID_BOOKING_STATUSES = new Set([
+  'confirmed',
+  'in_progress',
+  'extending',
+  'checked_in',
+]);
+const TERMINAL_BOOKING_STATUSES = new Set([
+  'completed',
+  'cancelled',
+  'expired',
+  'declined',
+  'no_show',
+  'disputed',
+  'refunded',
+]);
+const ALLOWED_LOCKED_CALL_EVENTS = new Set([
+  'call_end',
+  'call_cancel',
+  'call_decline',
+  'call_busy',
+  'call_missed',
+  'call_expired',
+]);
+
+export interface CommunicationEligibility {
+  canMessage: boolean;
+  canCall: boolean;
+  status: 'active' | 'locked_unpaid' | 'read_only' | 'closed';
+  lockReason: string | null;
+}
+
 @Injectable()
 export class ChatService {
   private readonly logger = new Logger(ChatService.name);
@@ -63,27 +94,144 @@ export class ChatService {
     @Optional() private readonly fcmService?: FcmService,
   ) {}
 
+  // ── Helper: Authoritative server-side booking/payment communication gate ───
+  async resolveCommunicationEligibility(conv: any): Promise<CommunicationEligibility> {
+    if (!conv) {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'closed',
+        lockReason: 'Conversation not found.',
+      };
+    }
+    if (conv.isConcierge) {
+      return { canMessage: true, canCall: false, status: 'active', lockReason: null };
+    }
+    if (!conv.bookingId) {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'read_only',
+        lockReason: 'Messaging and calling are only available on paid booking conversations.',
+      };
+    }
+    if (conv.status === 'read_only') {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'read_only',
+        lockReason: 'This booking session has ended. Chat and call history are read-only.',
+      };
+    }
+    if (conv.status === 'closed') {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'closed',
+        lockReason: 'This booking is closed. Messaging and calling are disabled.',
+      };
+    }
+
+    const booking = await this.prisma.customerBooking.findUnique({
+      where: { id: conv.bookingId },
+      select: {
+        id: true,
+        status: true,
+        paymentStatus: true,
+        customerId: true,
+        companionId: true,
+      },
+    });
+    if (!booking) {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'closed',
+        lockReason: 'Linked booking was not found.',
+      };
+    }
+
+    const bookingStatus = String(booking.status || '').toLowerCase();
+    const paymentStatus = String(booking.paymentStatus || '').toLowerCase();
+
+    if (TERMINAL_BOOKING_STATUSES.has(bookingStatus) || paymentStatus === 'refunded') {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: bookingStatus === 'completed' ? 'read_only' : 'closed',
+        lockReason: 'This booking has ended. Chat and call history are read-only.',
+      };
+    }
+
+    if (!ACTIVE_PAID_BOOKING_STATUSES.has(bookingStatus) || paymentStatus !== 'completed') {
+      return {
+        canMessage: false,
+        canCall: false,
+        status: 'locked_unpaid',
+        lockReason: 'Chat and voice calling unlock after companion acceptance and verified payment.',
+      };
+    }
+
+    if (booking.companionId && booking.customerId && this.prisma.customerBlock?.findFirst) {
+      const isBlocked = await this.prisma.customerBlock.findFirst({
+        where: {
+          OR: [
+            { blockerId: booking.customerId, blockedId: booking.companionId },
+            { blockerId: booking.companionId, blockedId: booking.customerId },
+          ],
+        },
+      });
+      if (isBlocked) {
+        return {
+          canMessage: false,
+          canCall: false,
+          status: 'closed',
+          lockReason: 'Messaging and calling are disabled because a participant is blocked.',
+        };
+      }
+    }
+
+    return { canMessage: true, canCall: true, status: 'active', lockReason: null };
+  }
+
   // ── Helper: Format conversation for client output ──────────────────────────
-  public formatConversation(conv: any, viewerRole: 'customer' | 'companion' | 'staff') {
+  public formatConversation(
+    conv: any,
+    viewerRole: 'customer' | 'companion' | 'staff',
+    eligibility?: CommunicationEligibility,
+  ) {
     const isCompanion = viewerRole === 'companion';
     const otherParticipantId = isCompanion ? conv.customerId : conv.companionId;
-    const isOnline = otherParticipantId ? this.chatGateway.isUserOnline(otherParticipantId) : false;
+    const rawStatus = eligibility?.status || conv.status || 'active';
+    const canMessage = eligibility ? eligibility.canMessage : rawStatus === 'active';
+    const canCall = eligibility
+      ? eligibility.canCall
+      : !conv.isConcierge && rawStatus === 'active' && Boolean(conv.bookingId);
+    // Never advertise a fake "Online Now" dot for support/concierge or closed/read-only chats.
+    const isOnline =
+      !conv.isConcierge && canMessage && otherParticipantId
+        ? Boolean(this.chatGateway.isUserOnline(otherParticipantId))
+        : false;
 
     return {
       id: conv.id,
       conversationId: conv.id,
       type: conv.isConcierge ? 'concierge' : 'companion',
       bookingId: conv.bookingId,
-      status: conv.status || 'active',
+      status: rawStatus,
+      canMessage,
+      canCall,
+      isPast: !conv.isConcierge && (rawStatus === 'read_only' || rawStatus === 'closed'),
+      lockReason: eligibility?.lockReason || null,
       displayName: isCompanion
         ? conv.customerName || 'Customer'
         : conv.isConcierge
-        ? 'CoBuddy Support Concierge'
+        ? 'CoBuddy Support'
         : conv.companionName || 'Companion',
       avatar: isCompanion ? conv.customerAvatar : conv.companionAvatar,
       activity: conv.activityName || 'Meetup Experience',
       activityName: conv.activityName || 'Meetup Experience',
-      lastMessage: conv.lastMessage || 'Tap to chat',
+      lastMessage: conv.lastMessage || 'Tap to view chat',
       lastMessageAt: conv.lastMessageAt || conv.createdAt,
       unreadCount: isCompanion ? conv.companionUnreadCount : conv.customerUnreadCount,
       customerLastReadAt: conv.customerLastReadAt || null,
@@ -95,7 +243,7 @@ export class ChatService {
     };
   }
 
-  // ── 1. Create or Get Unique Conversation for a Booking ─────────────────────
+  // ── 1. Create or Get Unique Conversation for a Paid Booking ────────────────
   async getOrCreateBookingConversation(customerId: string, bookingId: string) {
     if (!bookingId) {
       throw new BadRequestException('Booking ID is required.');
@@ -113,6 +261,23 @@ export class ChatService {
     if (booking.customerId !== customerId) {
       this.logger.warn(`Unauthorized booking chat access: Customer ${customerId} for booking ${bookingId}`);
       throw new ForbiddenException('You are not authorized to access this booking conversation.');
+    }
+
+    const bookingStatus = String(booking.status || '').toLowerCase();
+    const paymentStatus = String(booking.paymentStatus || '').toLowerCase();
+    const isTerminal = TERMINAL_BOOKING_STATUSES.has(bookingStatus) || paymentStatus === 'refunded';
+    const isPaidActive =
+      ACTIVE_PAID_BOOKING_STATUSES.has(bookingStatus) && paymentStatus === 'completed';
+
+    let conv = await this.prisma.customerConversation.findUnique({
+      where: { bookingId },
+    });
+
+    // Never create a booking chat before companion acceptance AND verified captured payment.
+    if (!conv && !isPaidActive) {
+      throw new BadRequestException(
+        'Chat and voice calling unlock automatically after companion acceptance and verified payment.',
+      );
     }
 
     const companionId = booking.companionId;
@@ -135,16 +300,14 @@ export class ChatService {
     const customerAvatar = booking.customer?.photoUrl || null;
     const activityName = booking.activityName || (booking as any).activityType || 'Meetup Experience';
 
-    let convStatus = 'active';
-    if (booking.status === 'completed') {
+    let convStatus: 'active' | 'read_only' | 'closed' = 'active';
+    if (bookingStatus === 'completed') {
       convStatus = 'read_only';
-    } else if (booking.status === 'cancelled' || booking.status === 'declined') {
+    } else if (isTerminal) {
       convStatus = 'closed';
+    } else if (!isPaidActive) {
+      convStatus = 'read_only';
     }
-
-    let conv = await this.prisma.customerConversation.findUnique({
-      where: { bookingId },
-    });
 
     if (!conv) {
       conv = await this.prisma.customerConversation.create({
@@ -161,7 +324,7 @@ export class ChatService {
           activityName,
         },
       });
-      this.logger.log(`Created unique conversation ${conv.id} for booking ${bookingId}`);
+      this.logger.log(`Created unique conversation ${conv.id} for paid booking ${bookingId}`);
     } else {
       conv = await this.prisma.customerConversation.update({
         where: { id: conv.id },
@@ -176,10 +339,11 @@ export class ChatService {
       });
     }
 
-    return this.formatConversation(conv, 'customer');
+    const eligibility = await this.resolveCommunicationEligibility(conv);
+    return this.formatConversation(conv, 'customer', eligibility);
   }
 
-  // ── Update Conversation Status by Booking ID ───────────────────────────────
+  // ── Update Conversation Status by Booking ID (emits lock + call termination) ─
   async updateBookingConversationStatus(bookingId: string, status: 'active' | 'read_only' | 'closed') {
     if (!bookingId) return null;
     try {
@@ -191,6 +355,32 @@ export class ChatService {
         where: { id: conv.id },
         data: { status },
       });
+      if (status === 'read_only' || status === 'closed') {
+        const lockPayload = {
+          conversationId: conv.id,
+          bookingId,
+          status,
+          canMessage: false,
+          canCall: false,
+          lockReason: 'This booking has ended. Chat and call history are read-only.',
+          timestamp: new Date().toISOString(),
+        };
+        this.chatGateway.broadcastConversationLocked?.(conv.id, lockPayload);
+        // Immediately end any ringing/pending call for both sides.
+        if (conv.customerId) {
+          this.pendingInboundCalls.delete(conv.customerId);
+          this.chatGateway.emitCallSignalToUser(conv.customerId, {
+            event: 'call_end',
+            reason: 'booking_ended',
+            bookingId,
+            conversationId: conv.id,
+            timestamp: lockPayload.timestamp,
+          });
+        }
+        if (conv.companionId) {
+          void this.relayChatEventToCompanionBackend(conv, 'conversation_locked', lockPayload).catch(() => {});
+        }
+      }
       this.logger.log(`Updated conversation ${conv.id} status to ${status} for booking ${bookingId}`);
       return updated;
     } catch (err: any) {
@@ -199,70 +389,14 @@ export class ChatService {
     }
   }
 
-  // ── 2. Backward Compatible Companion Conversation ──────────────────────────
-  async getOrCreateCompanionConversation(customerId: string, companionId: string, bookingId?: string) {
-    if (!companionId && !bookingId) {
-      const activeSession = await this.prisma.customerSession.findFirst({
-        where: { customerId, status: { in: ['checked_in', 'active', 'extending'] } },
-        include: { booking: true },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (activeSession) {
-        bookingId = activeSession.bookingId;
-        companionId = activeSession.companionId;
-      }
+  // ── 2. Strict Booking-Scoped Companion Conversation (no direct fallback) ───
+  async getOrCreateCompanionConversation(customerId: string, _companionId: string, bookingId?: string) {
+    if (!bookingId || !String(bookingId).trim()) {
+      throw new BadRequestException(
+        'A confirmed, paid bookingId is required to open a companion conversation.',
+      );
     }
-
-    if (bookingId) {
-      return this.getOrCreateBookingConversation(customerId, bookingId);
-    }
-
-    // Look for active booking between this customer and companion
-    const activeBooking = await this.prisma.customerBooking.findFirst({
-      where: {
-        customerId,
-        companionId,
-        status: { in: ['confirmed', 'accepted', 'in_progress', 'pending'] },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    if (activeBooking) {
-      return this.getOrCreateBookingConversation(customerId, activeBooking.id);
-    }
-
-    // Fallback: direct conversation
-    let conv = await this.prisma.customerConversation.findFirst({
-      where: { customerId, companionId, isConcierge: false },
-    });
-
-    if (!conv) {
-      let companionName = 'Companion';
-      if (this.companionClient) {
-        try {
-          const comp = await this.companionClient.getCompanionById(companionId);
-          companionName = comp?.displayName || comp?.name || 'Companion';
-        } catch {}
-      }
-      const customer = await this.prisma.customer.findUnique({
-        where: { id: customerId },
-        select: { name: true },
-      });
-
-      conv = await this.prisma.customerConversation.create({
-        data: {
-          customerId,
-          companionId,
-          isConcierge: false,
-          status: 'active',
-          companionName,
-          customerName: customer?.name || 'Customer',
-          activityName: 'Direct Chat',
-        },
-      });
-    }
-
-    return this.formatConversation(conv, 'customer');
+    return this.getOrCreateBookingConversation(customerId, String(bookingId).trim());
   }
 
   // ── 3. Concierge Support Chat ──────────────────────────────────────────────
@@ -299,9 +433,10 @@ export class ChatService {
     return this.formatConversation(conv, 'customer');
   }
 
-  // ── 4. List Customer Conversations with Search ─────────────────────────────
+  // ── 4. List Customer Conversations with Authoritative Eligibility ──────────
   async listConversations(customerId: string, search?: string) {
-    const where: any = { customerId };
+    // Keep personal booking threads separate from Concierge/Support threads.
+    const where: any = { customerId, isConcierge: false };
     if (search && search.trim()) {
       const q = search.trim();
       where.OR = [
@@ -317,7 +452,12 @@ export class ChatService {
       orderBy: { lastMessageAt: 'desc' },
     });
 
-    return conversations.map((c) => this.formatConversation(c, 'customer'));
+    return Promise.all(
+      conversations.map(async (c) => {
+        const eligibility = await this.resolveCommunicationEligibility(c);
+        return this.formatConversation(c, 'customer', eligibility);
+      }),
+    );
   }
 
   // ── 5. Get Messages with Cursor/Page Pagination and Participant Check ───────
@@ -334,18 +474,6 @@ export class ChatService {
     if (!conv && conversationId) {
       conv = await this.prisma.customerConversation.findUnique({
         where: { bookingId: conversationId },
-      });
-    }
-
-    if (!conv && conversationId) {
-      conv = await this.prisma.customerConversation.findFirst({
-        where: {
-          OR: [
-            { customerId: participant.id, companionId: conversationId },
-            { companionId: participant.id, customerId: conversationId },
-          ],
-        },
-        orderBy: { updatedAt: 'desc' },
       });
     }
 
@@ -437,8 +565,9 @@ export class ChatService {
       }
     }
 
+    const eligibility = await this.resolveCommunicationEligibility(conv);
     return {
-      conversation: this.formatConversation(conv, participant.role),
+      conversation: this.formatConversation(conv, participant.role, eligibility),
       data: messages.map((m) => formatClientMessage(m)),
       total,
       page,
@@ -499,18 +628,6 @@ export class ChatService {
       });
     }
 
-    if (!conv && conversationId) {
-      conv = await this.prisma.customerConversation.findFirst({
-        where: {
-          OR: [
-            { customerId: sender.id, companionId: conversationId },
-            { companionId: sender.id, customerId: conversationId },
-          ],
-        },
-        orderBy: { updatedAt: 'desc' },
-      });
-    }
-
     if (!conv) {
       throw new NotFoundException('Conversation not found');
     }
@@ -523,12 +640,14 @@ export class ChatService {
       throw new ForbiddenException('You are not authorized to send messages in this conversation.');
     }
 
-    // Lifecycle policy checks
-    if (conv.status === 'read_only') {
-      throw new BadRequestException('This booking session has ended. Conversation is read-only.');
-    }
-    if (conv.status === 'closed') {
-      throw new BadRequestException('This booking has been cancelled or declined. Messaging is closed.');
+    // Authoritative live booking/payment/block check (staff replies on concierge remain allowed)
+    if (sender.role !== 'staff') {
+      const eligibility = await this.resolveCommunicationEligibility(conv);
+      if (!eligibility.canMessage) {
+        throw new BadRequestException(
+          eligibility.lockReason || 'Messaging is currently unavailable for this booking.',
+        );
+      }
     }
 
     // Block checks
@@ -784,7 +903,7 @@ export class ChatService {
     messageId: string,
     text: string,
   ) {
-    const cleanText = String(text || '').trim();
+    let cleanText = String(text || '').trim();
     if (!cleanText) {
       throw new BadRequestException('Message text cannot be empty.');
     }
@@ -794,8 +913,20 @@ export class ChatService {
     if (!conv) throw new NotFoundException('Conversation not found');
     if (sender.role === 'customer' && conv.customerId !== sender.id) throw new ForbiddenException();
     if (sender.role === 'companion' && conv.companionId !== sender.id) throw new ForbiddenException();
-    if (conv.status === 'read_only' || conv.status === 'closed') {
-      throw new BadRequestException('Cannot edit messages in a closed conversation.');
+    const eligibility = await this.resolveCommunicationEligibility(conv);
+    if (!eligibility.canMessage) {
+      throw new BadRequestException(eligibility.lockReason || 'Cannot edit messages in a closed conversation.');
+    }
+
+    // Apply the exact same safety/contact filter on edits as on new messages
+    const filterResult = filterChatMessage(cleanText);
+    if (!filterResult.allowed) {
+      throw new BadRequestException(
+        filterResult.blockMessage || 'This message violates CoBuddy safety guidelines.',
+      );
+    }
+    if (filterResult.masked) {
+      cleanText = filterResult.sanitizedText;
     }
 
     const message = await this.prisma.customerMessage.findFirst({
@@ -844,8 +975,9 @@ export class ChatService {
     if (!conv) throw new NotFoundException('Conversation not found');
     if (sender.role === 'customer' && conv.customerId !== sender.id) throw new ForbiddenException();
     if (sender.role === 'companion' && conv.companionId !== sender.id) throw new ForbiddenException();
-    if (conv.status === 'closed' || conv.status === 'read_only') {
-      throw new BadRequestException('Cannot unsend messages in a closed conversation.');
+    const eligibility = await this.resolveCommunicationEligibility(conv);
+    if (!eligibility.canMessage) {
+      throw new BadRequestException(eligibility.lockReason || 'Cannot unsend messages in a closed conversation.');
     }
 
     const message = await this.prisma.customerMessage.findFirst({
@@ -1325,43 +1457,24 @@ export class ChatService {
         where: { bookingId: targetId },
       });
     }
-    if (!conv && targetId) {
-      conv = await this.prisma.customerConversation.findFirst({
-        where: {
-          OR: [
-            { customerId: sender.id, companionId: targetId },
-            { companionId: sender.id, customerId: targetId },
-          ],
-        },
-        orderBy: { updatedAt: 'desc' },
-      });
-    }
     if (!conv) {
       throw new NotFoundException('Conversation not found for call signaling');
     }
     if (conv.customerId !== sender.id) {
       throw new ForbiddenException('Not authorized for this call');
     }
-    if (conv.status === 'closed' || conv.status === 'read_only') {
-      throw new BadRequestException('Calls are unavailable on completed or cancelled bookings.');
-    }
-    if (['call_accept', 'call_decline', 'call_end', 'call_busy', 'call_missed', 'call_cancel', 'call_expired'].includes(payload.event)) {
+    const isCleanupEvent = ALLOWED_LOCKED_CALL_EVENTS.has(payload.event);
+    if (isCleanupEvent) {
       const existing = this.pendingInboundCalls.get(sender.id);
       if (existing && (!payload.callId || existing.signal?.callId === payload.callId)) {
         this.pendingInboundCalls.delete(sender.id);
       }
-    }
-    if (conv.companionId && conv.customerId) {
-      const isBlocked = await this.prisma.customerBlock.findFirst({
-        where: {
-          OR: [
-            { blockerId: conv.customerId, blockedId: conv.companionId },
-            { blockerId: conv.companionId, blockedId: conv.customerId },
-          ],
-        },
-      });
-      if (isBlocked) {
-        throw new BadRequestException('Cannot call a blocked participant.');
+    } else {
+      const eligibility = await this.resolveCommunicationEligibility(conv);
+      if (!eligibility.canCall) {
+        throw new BadRequestException(
+          eligibility.lockReason || 'Voice calls are only available on confirmed, paid active bookings.',
+        );
       }
     }
 
@@ -1455,6 +1568,29 @@ export class ChatService {
     }
 
     const ev = body.signal?.event;
+    if (!ALLOWED_LOCKED_CALL_EVENTS.has(ev)) {
+      const convForGate = body.conversationId
+        ? await this.prisma.customerConversation?.findUnique?.({ where: { id: body.conversationId } })
+        : body.bookingId
+          ? await this.prisma.customerConversation?.findUnique?.({ where: { bookingId: body.bookingId } })
+          : null;
+      if (convForGate) {
+        const eligibility = await this.resolveCommunicationEligibility(convForGate);
+        if (!eligibility.canCall) {
+          return { delivered: false, reason: eligibility.lockReason || 'Booking is not eligible for calls' };
+        }
+      } else if (body.bookingId && this.prisma.customerBooking?.findUnique) {
+        const b = await this.prisma.customerBooking.findUnique({
+          where: { id: body.bookingId },
+          select: { status: true, paymentStatus: true },
+        });
+        const bs = String(b?.status || '').toLowerCase();
+        const ps = String(b?.paymentStatus || '').toLowerCase();
+        if (!b || TERMINAL_BOOKING_STATUSES.has(bs) || !ACTIVE_PAID_BOOKING_STATUSES.has(bs) || ps !== 'completed') {
+          return { delivered: false, reason: 'Booking is not active and paid' };
+        }
+      }
+    }
     const signalWithExpiry =
       ev === 'call_initiate' && !body.signal.expiresAt
         ? { ...body.signal, expiresAt: new Date(Date.now() + 45_000).toISOString() }

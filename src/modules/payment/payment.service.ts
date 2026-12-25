@@ -2236,13 +2236,91 @@ function openCheckout() {
             : { count: 0 };
           const transitionedFromPending =
             txRecord?.status === 'pending' && Boolean(updatedTx?.count);
+
+          // Record refundId on the specific Razorpay order that was refunded (never lose per-payment refund IDs)
+          if (webhookPaymentId && tx.customerRazorpayOrder?.updateMany) {
+            await tx.customerRazorpayOrder.updateMany({
+              where: { paymentId: webhookPaymentId },
+              data: { refundId } as any,
+            });
+          }
+
+          let isFullyRefunded = true;
+          let nextRefundStatus: 'completed' | 'processing' | 'partial' = 'completed';
+          let cumulativeRefundAmount: number | undefined;
+
           if (targetBookingId) {
+            const [bookingRow, paidOrders, allRefundTxs] = await Promise.all([
+              tx.customerBooking.findUnique?.({
+                where: { id: targetBookingId },
+                select: { totalAmount: true, refundId: true, paymentStatus: true },
+              }) ?? Promise.resolve(null),
+              tx.customerRazorpayOrder?.findMany?.({
+                where: { bookingId: targetBookingId, status: 'paid' },
+                select: { amount: true, paymentId: true, refundId: true },
+              }) ?? Promise.resolve([]),
+              tx.customerTransaction.findMany?.({
+                where: { bookingId: targetBookingId, type: 'refund' },
+                select: { id: true, amount: true, status: true, referenceId: true },
+              }) ?? Promise.resolve([]),
+            ]);
+
+            const capturedOrdersPaise = (paidOrders || []).reduce(
+              (sum: number, o: any) => sum + toPaise(o.amount),
+              0,
+            );
+            const capturedTotalPaise =
+              capturedOrdersPaise > 0
+                ? capturedOrdersPaise
+                : bookingRow?.totalAmount != null
+                  ? toPaise(bookingRow.totalAmount)
+                  : 0;
+
+            const hasRefundLedgerRows = Array.isArray(allRefundTxs) && allRefundTxs.length > 0;
+            const completedRefundPaise = hasRefundLedgerRows
+              ? allRefundTxs
+                  .filter(
+                    (r: any) =>
+                      r.status === 'completed' || (txRecord && r.id === txRecord.id),
+                  )
+                  .reduce((sum: number, r: any) => sum + toPaise(r.amount), 0)
+              : webhookAmountPaise !== null
+                ? webhookAmountPaise
+                : txRecord
+                  ? toPaise(txRecord.amount)
+                  : 0;
+            const hasPendingRefunds = hasRefundLedgerRows
+              ? allRefundTxs.some(
+                  (r: any) =>
+                    r.id !== txRecord?.id &&
+                    (r.status === 'pending' || r.status === 'processing'),
+                )
+              : false;
+
+            if (capturedTotalPaise > 0 && completedRefundPaise < capturedTotalPaise) {
+              isFullyRefunded = false;
+              nextRefundStatus = hasPendingRefunds ? 'processing' : 'partial';
+            } else if (hasPendingRefunds) {
+              isFullyRefunded = false;
+              nextRefundStatus = 'processing';
+            }
+
+            if (hasRefundLedgerRows) {
+              cumulativeRefundAmount = Math.round(completedRefundPaise) / 100;
+            }
+
             await tx.customerBooking.updateMany?.({
               where: { id: targetBookingId },
               data: {
-                refundStatus: 'completed',
-                paymentStatus: 'refunded',
-                refundId,
+                refundStatus: nextRefundStatus,
+                ...(isFullyRefunded ? { paymentStatus: 'refunded' } : {}),
+                ...(cumulativeRefundAmount !== undefined
+                  ? { refundAmount: cumulativeRefundAmount }
+                  : {}),
+                // Preserve first recorded refundId if booking already tracks one;
+                // every individual refund ID remains stored in customerTransaction.referenceId
+                // and customerRazorpayOrder.refundId.
+                ...(bookingRow?.refundId ? {} : { refundId }),
               } as any,
             });
           }
@@ -2255,7 +2333,7 @@ function openCheckout() {
               data: { pendingRefunds: { decrement: txRecord.amount } },
             });
           }
-          if (targetBookingId && updatedTx?.count) {
+          if (targetBookingId && updatedTx?.count && isFullyRefunded) {
             void this.companionClient
               ?.syncBookingPaymentStatus?.(targetBookingId, 'refunded')
               ?.catch(() => {});
@@ -2263,10 +2341,12 @@ function openCheckout() {
           return {
             processed: true,
             duplicate: Boolean(txRecord && !updatedTx?.count),
+            isFullyRefunded,
+            refundStatus: nextRefundStatus,
           };
         }
 
-        // refund.failed — never overwrite a completed refund
+        // refund.failed — never overwrite a completed or partially refunded booking
         const updatedTx = txRecord
           ? await tx.customerTransaction.updateMany?.({
               where: {
@@ -2284,7 +2364,7 @@ function openCheckout() {
               id: targetBookingId,
               OR: [
                 { refundStatus: null },
-                { refundStatus: { not: 'completed' } },
+                { refundStatus: { notIn: ['completed', 'partial'] } },
               ],
             } as any,
             data: { refundStatus: 'failed', refundId } as any,

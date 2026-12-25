@@ -332,14 +332,27 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
     }
   }
 
-  // ── Typing Indicator ───────────────────────────────────────────────────────
+  // ── Typing Indicator (participant + active conversation only) ──────────────
   @SubscribeMessage('typing')
-  handleTyping(
+  async handleTyping(
     @MessageBody() data: { conversationId: string; isTyping: boolean },
     @ConnectedSocket() client: Socket,
   ) {
     const user = client.data?.user;
     if (!user || !data?.conversationId) return;
+
+    const conversation = await this.prisma.customerConversation
+      .findUnique({
+        where: { id: data.conversationId },
+        select: { id: true, customerId: true, companionId: true, status: true },
+      })
+      .catch(() => null);
+    if (!conversation || conversation.status !== 'active') return;
+    const isParticipant =
+      (user.role === 'customer' && conversation.customerId === user.id) ||
+      (user.role === 'companion' && conversation.companionId === user.id) ||
+      user.role === 'staff';
+    if (!isParticipant) return;
 
     const room = `conversation_${data.conversationId}`;
     client.to(room).emit('user_typing', {
@@ -393,6 +406,11 @@ export class ChatGateway implements OnGatewayConnection, OnGatewayDisconnect, On
   public broadcastMessageDeleted(conversationId: string, payload: any) {
     if (!this.server) return;
     this.server.to(`conversation_${conversationId}`).emit('message_deleted', payload);
+  }
+
+  public broadcastConversationLocked(conversationId: string, payload: any) {
+    if (!this.server) return;
+    this.server.to(`conversation_${conversationId}`).emit('conversation_locked', payload);
   }
 
   public emitCallSignalToUser(userId: string, signal: any) {

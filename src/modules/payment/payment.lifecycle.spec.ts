@@ -1211,4 +1211,64 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(tx.customerBooking.updateMany).not.toHaveBeenCalled();
   });
 
+  it('keeps booking paymentStatus intact and marks refundStatus=partial on partial refund webhook', async () => {
+    process.env.RAZORPAY_WEBHOOK_SECRET = 'whsec_test_partial';
+    const tx: any = {
+      customerTransaction: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'tx-rf-part',
+          bookingId: 'bk-part',
+          customerId: 'cust-1',
+          amount: 2394,
+          status: 'pending',
+        }),
+        findMany: jest.fn().mockResolvedValue([
+          { id: 'tx-rf-part', amount: 2394, status: 'completed', referenceId: 'rfnd_part_1' },
+        ]),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerBooking: {
+        findUnique: jest.fn().mockResolvedValue({
+          totalAmount: 3192,
+          refundId: null,
+          paymentStatus: 'completed',
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerRazorpayOrder: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerWallet: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue({ orderId: 'o-part', bookingId: 'bk-part', amount: 3192, isTestMode: true }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const companionClient = { syncBookingPaymentStatus: jest.fn().mockResolvedValue(undefined) };
+    const rawBody = JSON.stringify({
+      event: 'refund.processed',
+      payload: {
+        refund: {
+          entity: { id: 'rfnd_part_1', payment_id: 'pay_part_1', amount: 239400, notes: { bookingId: 'bk-part' } },
+        },
+      },
+    });
+    const sig = crypto.createHmac('sha256', 'whsec_test_partial').update(rawBody).digest('hex');
+    const service = new PaymentService(prisma, companionClient as any);
+    const res = await service.handleWebhook(sig, rawBody);
+
+    expect(res).toMatchObject({ received: true, isFullyRefunded: false, refundStatus: 'partial' });
+    expect(tx.customerRazorpayOrder.updateMany).toHaveBeenCalledWith({
+      where: { paymentId: 'pay_part_1' },
+      data: { refundId: 'rfnd_part_1' },
+    });
+    const bookingPatch = tx.customerBooking.updateMany.mock.calls[0][0].data;
+    expect(bookingPatch.refundStatus).toBe('partial');
+    expect(bookingPatch.paymentStatus).toBeUndefined();
+    expect(bookingPatch.refundAmount).toBe(2394);
+    expect(companionClient.syncBookingPaymentStatus).not.toHaveBeenCalled();
+  });
+
 });
