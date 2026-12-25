@@ -142,9 +142,14 @@ export class DiscoveryService {
           })
         : Promise.resolve([]),
     ]);
-    if (customerId && data?.companions && blocked.length > 0) {
-      const blockedIds = new Set(blocked.map((b) => b.blockedId));
-      data.companions = data.companions.filter((c: any) => !blockedIds.has(c.id));
+    if (data?.companions && Array.isArray(data.companions)) {
+      const blockedIds = customerId ? new Set(blocked.map((b) => b.blockedId)) : new Set<string>();
+      data.companions = data.companions.filter(
+        (c: any) =>
+          !blockedIds.has(c.id) &&
+          c?.isOnline !== false &&
+          c?.isBookable !== false,
+      );
       if (typeof data.total === 'number') {
         data.total = data.companions.length;
       }
@@ -162,7 +167,9 @@ export class DiscoveryService {
           })
         : Promise.resolve([]),
     ]);
-    const allCompanions = Array.isArray(data.companions) ? data.companions : [];
+    const allCompanions = (Array.isArray(data.companions) ? data.companions : []).filter(
+      (c: any) => c?.isOnline !== false && c?.isBookable !== false,
+    );
     const topRated = allCompanions.filter((c: any) => (c.rating ?? 0) >= 4.8);
     let list = topRated.length > 0 ? topRated : allCompanions.slice(0, 6);
     if (customerId && list.length > 0 && blocked.length > 0) {
