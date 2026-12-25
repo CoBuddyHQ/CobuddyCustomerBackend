@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import * as vm from 'node:vm';
 import {
   BadRequestException,
   ConflictException,
@@ -317,7 +318,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(html).toContain('TEST MODE – NO REAL CHARGE');
     expect(html).toContain('https://checkout.razorpay.com/v1/checkout.js');
     expect(html).toContain('success@razorpay');
-    expect(html).toContain('netbanking');
+    expect(html).toContain('Net Banking');
     expect(html).toContain('mark-failed');
     expect(html).toContain('cobuddy://payment/result');
     expect(html).toContain('res.raw.data');
@@ -494,6 +495,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
       },
     };
     const service = new PaymentService(prisma);
+    const check = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({ok: true, json: async () => ({items: []})} as any);
     const reused = await service.createExtensionOrder(
       'cust-1',
       'ext-1',
@@ -503,6 +505,7 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     );
     expect(reused.orderId).toBe('order_ext_open_1');
     expect(reused.reused).toBe(true);
+    check.mockRestore();
     expect(reused.checkoutPath).toContain('/payments/checkout/order_ext_open_1?token=');
     expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
 
@@ -631,4 +634,78 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
     fetchSpy.mockRestore();
   });
+  it('opens test checkout only on explicit tap, guards double open, and returns to app on provider failure', async () => {
+    const order = {
+      orderId: 'order_ext_ui_1', bookingId: 'bk-1', customerId: 'cust-1',
+      amount: 1994, currency: 'INR', status: 'created', isTestMode: true,
+      description: 'EXT:ext-1 Session extension',
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {findFirst: jest.fn().mockResolvedValue(order)},
+      customer: {findUnique: jest.fn().mockResolvedValue({name: 'Private Name', phone: '9999999999'})},
+    };
+    const service = new PaymentService(prisma);
+    const token = service.createCheckoutSessionToken(order.orderId, order.customerId);
+    const html = await service.renderHostedCheckoutHtml(order.orderId, token);
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeTruthy();
+    expect(html).toContain('Open Secure Checkout');
+    expect(html).not.toContain('9999999999');
+    expect(prisma.customer.findUnique).not.toHaveBeenCalled();
+    const elements: Record<string, any> = {status: {style: {}, innerText: ''}, retryBtn: {style: {}}, returnBtn: {href: ''}};
+    const handlers: Record<string, Function> = {};
+    const open = jest.fn();
+    const Razorpay = jest.fn(function(this: any) {
+      this.on = (name: string, handler: Function) => {handlers[name] = handler;};
+      this.open = open;
+    });
+    const fetch = jest.fn().mockResolvedValue({ok: true});
+    const context = vm.createContext({document: {getElementById: (id: string) => elements[id]}, Razorpay, fetch});
+    vm.runInContext(script as string, context);
+    expect(open).not.toHaveBeenCalled();
+    expect(context.options.method).toBeUndefined();
+    expect(context.options.config).toBeUndefined();
+    expect(context.options.retry.enabled).toBe(false);
+    expect(context.options.amount).toBe(199400);
+    context.openCheckout();
+    context.openCheckout();
+    expect(open).toHaveBeenCalledTimes(1);
+    handlers['payment.failed']({error: {code: 'BAD_REQUEST_ERROR', description: 'Provider test error'}});
+    context.options.modal.ondismiss();
+    expect(elements.status.innerText).toContain('Provider test error');
+    expect(elements.retryBtn.style.display).toBe('none');
+    expect(elements.returnBtn.href).toContain('status=failed');
+    context.openCheckout();
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toContain('/mark-failed?token=');
+  });
+
+  it('does not replace a failed extension order while a provider payment is authorized or created', async () => {
+    const order = {
+      orderId: 'order_pending_1', bookingId: 'bk-1', customerId: 'cust-1',
+      amount: 1994, currency: 'INR', status: 'failed', isTestMode: true,
+      description: 'EXT:ext-1 Session extension',
+    };
+    const prisma: any = {customerRazorpayOrder: {findFirst: jest.fn().mockResolvedValue(order), create: jest.fn()}};
+    const service = new PaymentService(prisma);
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true, json: async () => ({items: [{id: 'pay_pending', order_id: order.orderId, amount: 199400, currency: 'INR', status: 'authorized', captured: false}]}),
+    } as any);
+    try {
+      await expect(service.createExtensionOrder('cust-1', 'ext-1', 1994, 'bk-1', order.description)).rejects.toThrow(/still processing/);
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+    } finally { fetchSpy.mockRestore(); }
+  });
+
+  it('does not open a test order with a mismatched live-mode record', async () => {
+    const prisma: any = {customerRazorpayOrder: {findFirst: jest.fn().mockResolvedValue({
+      orderId: 'order_wrong_mode', bookingId: 'bk-1', customerId: 'cust-1', amount: 1000, currency: 'INR',
+      status: 'created', isTestMode: false,
+    })}};
+    const service = new PaymentService(prisma);
+    const token = service.createCheckoutSessionToken('order_wrong_mode', 'cust-1');
+    await expect(service.renderHostedCheckoutHtml('order_wrong_mode', token)).rejects.toBeInstanceOf(ConflictException);
+  });
+
 });
