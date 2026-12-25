@@ -27,6 +27,7 @@ import { UploadsModule } from './modules/uploads/uploads.module';
 import { SystemModule } from './modules/system/system.module';
 import { MapsModule } from './modules/maps/maps.module';
 import { CompanionClientModule } from './modules/companion-client/companion-client.module';
+import { QaFixturesModule } from './modules/qa/qa-fixtures.module';
 import { AppController } from './app.controller';
 
 @Module({
@@ -72,6 +73,7 @@ import { AppController } from './app.controller';
     SystemModule,
     MapsModule,
     CompanionClientModule,
+    QaFixturesModule,
   ],
   controllers: [AppController],
   providers: [

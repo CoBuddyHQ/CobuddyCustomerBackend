@@ -23,6 +23,9 @@ async function bootstrap() {
     if (process.env.OTP_TEST_BYPASS_ENABLED === 'true') {
       invalidProductionConfig.push('OTP_TEST_BYPASS_ENABLED must be false');
     }
+    if (process.env.QA_FIXTURES_ENABLED === 'true') {
+      invalidProductionConfig.push('QA_FIXTURES_ENABLED must be false');
+    }
     if (!process.env.DATABASE_URL) {
       invalidProductionConfig.push('DATABASE_URL is required');
     }
