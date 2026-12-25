@@ -2,106 +2,110 @@ import { ForbiddenException } from '@nestjs/common';
 import { QaFixturesController } from './qa-fixtures.controller';
 import {
   assertQaFixtureAllowed,
-  isPhoneQaAllowlisted,
   isQaFixtureEnabled,
+  isUserIdQaAllowlisted,
 } from '../../common/utils/qa-fixture.util';
 
-describe('Customer QaFixturesController & security guards', () => {
+describe('Customer QaFixturesController — strict isolated QA guards', () => {
   const origEnv = { ...process.env };
+  const HEADER_SECRET = 'isolated-qa-header-secret-32-chars';
+
+  function enableIsolatedQa() {
+    process.env.NODE_ENV = 'test';
+    process.env.QA_ENVIRONMENT = 'isolated_qa';
+    process.env.QA_FIXTURES_ENABLED = 'true';
+    process.env.DATABASE_URL = 'postgresql://user:pass@localhost:5432/cobuddy_customer';
+    process.env.QA_ISOLATED_DATABASE_URL = 'postgresql://user:pass@localhost:5433/cobuddy_customer_qa';
+    process.env.QA_FIXTURE_HEADER_SECRET = HEADER_SECRET;
+    process.env.QA_ALLOWED_USER_IDS = 'qa-cust-001';
+    delete process.env.WEBSITE_SITE_NAME;
+    delete process.env.WEBSITE_INSTANCE_ID;
+    delete process.env.QA_ALLOW_DEDICATED_AZURE_QA;
+    delete process.env.OTP_TEST_ALLOWED_PHONES;
+  }
 
   beforeEach(() => {
-    process.env = { ...origEnv, NODE_ENV: 'test' };
-    delete process.env.QA_FIXTURES_ENABLED;
-    delete process.env.QA_ALLOWED_PHONES;
-    delete process.env.OTP_TEST_ALLOWED_PHONES;
-    delete process.env.QA_FIXTURE_HEADER_SECRET;
+    process.env = { ...origEnv };
+    enableIsolatedQa();
   });
 
   afterAll(() => {
     process.env = origEnv;
   });
 
-  it('hard-denies in production even when QA_FIXTURES_ENABLED=true and allowlisted', async () => {
+  it('rejects production even when every QA flag is enabled', () => {
     process.env.NODE_ENV = 'production';
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    process.env.QA_ALLOWED_PHONES = '9000000001';
     expect(isQaFixtureEnabled()).toBe(false);
-    expect(isPhoneQaAllowlisted('9000000001')).toBe(false);
-    expect(() => assertQaFixtureAllowed('9000000001')).toThrow(ForbiddenException);
-
-    const prisma = { customer: { findUnique: jest.fn() }, customerKyc: { upsert: jest.fn() } };
-    const ctrl = new QaFixturesController(prisma as any);
-    await expect(ctrl.simulateKyc({ user: { sub: 'c1', phone: '9000000001' } })).rejects.toBeInstanceOf(ForbiddenException);
-    expect(prisma.customerKyc.upsert).not.toHaveBeenCalled();
+    expect(isUserIdQaAllowlisted('qa-cust-001')).toBe(false);
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
   });
 
-  it('rejects when QA_FIXTURES_ENABLED is not true', () => {
-    process.env.QA_ALLOWED_PHONES = '9000000001';
-    expect(() => assertQaFixtureAllowed('9000000001')).toThrow(ForbiddenException);
+  it('rejects shared dev / staging NODE_ENV without QA_ENVIRONMENT=isolated_qa', () => {
+    process.env.NODE_ENV = 'development';
+    delete process.env.QA_ENVIRONMENT;
+    expect(isQaFixtureEnabled()).toBe(false);
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
+
+    process.env.QA_ENVIRONMENT = 'staging';
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
   });
 
-  it('rejects wildcard * and non-allowlisted phones', () => {
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    process.env.QA_ALLOWED_PHONES = '*,9000000001';
-    expect(() => assertQaFixtureAllowed('9999988888')).toThrow(ForbiddenException);
-    expect(() => assertQaFixtureAllowed('+919000000001')).not.toThrow();
+  it('rejects shared Azure dev App Service instances', () => {
+    process.env.WEBSITE_SITE_NAME = 'cobuddy-customer-api-avinash';
+    expect(isQaFixtureEnabled()).toBe(false);
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
   });
 
-  it('rejects missing or invalid x-qa-fixture-key when QA_FIXTURE_HEADER_SECRET is configured', () => {
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    process.env.QA_ALLOWED_PHONES = '9000000001';
-    process.env.QA_FIXTURE_HEADER_SECRET = 'qa-secret-123';
-    expect(() => assertQaFixtureAllowed('9000000001', undefined)).toThrow(ForbiddenException);
-    expect(() => assertQaFixtureAllowed('9000000001', 'wrong-key')).toThrow(ForbiddenException);
-    expect(() => assertQaFixtureAllowed('9000000001', 'qa-secret-123')).not.toThrow();
+  it('rejects missing QA_ISOLATED_DATABASE_URL or same database as DATABASE_URL', () => {
+    delete process.env.QA_ISOLATED_DATABASE_URL;
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
+
+    process.env.QA_ISOLATED_DATABASE_URL = process.env.DATABASE_URL;
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
   });
 
-  it('records TEST_SIMULATED KYC fixture without promoting status to verified or granting live access', async () => {
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    process.env.QA_ALLOWED_PHONES = '9000000001';
-    const prisma = {
-      customerKyc: {
-        findUnique: jest.fn().mockResolvedValue({ status: 'unverified', digilockerMeta: {} }),
-        upsert: jest.fn().mockResolvedValue({}),
-      },
-    };
-    const ctrl = new QaFixturesController(prisma as any);
-    const res = await ctrl.simulateKyc({ user: { sub: 'c1', phone: '+919000000001' } });
-    expect(res).toMatchObject({
-      success: true,
+  it('never falls back to OTP_TEST_ALLOWED_PHONES and rejects wildcards', () => {
+    process.env.OTP_TEST_ALLOWED_PHONES = '9000000001';
+    process.env.QA_ALLOWED_USER_IDS = '*';
+    expect(() => assertQaFixtureAllowed('9000000001', HEADER_SECRET)).toThrow(ForbiddenException);
+    expect(() => assertQaFixtureAllowed('qa-cust-001', HEADER_SECRET)).toThrow(ForbiddenException);
+  });
+
+  it('requires a configured >=16 char header secret and constant-time match', () => {
+    process.env.QA_FIXTURE_HEADER_SECRET = 'short';
+    expect(() => assertQaFixtureAllowed('qa-cust-001', 'short')).toThrow(ForbiddenException);
+
+    process.env.QA_FIXTURE_HEADER_SECRET = HEADER_SECRET;
+    expect(() => assertQaFixtureAllowed('qa-cust-001', undefined)).toThrow(ForbiddenException);
+    expect(() => assertQaFixtureAllowed('qa-cust-001', 'wrong-secret-0000000000000000000')).toThrow(ForbiddenException);
+  });
+
+  it('returns TEST_SIMULATED without touching live KYC or payment tables', () => {
+    const ctrl = new QaFixturesController();
+    const kyc = ctrl.simulateKyc({ user: { sub: 'qa-cust-001' } }, HEADER_SECRET);
+    const pay = ctrl.simulatePayment({ user: { sub: 'qa-cust-001' } }, HEADER_SECRET);
+    expect(kyc).toMatchObject({
       status: 'TEST_SIMULATED',
       provider: 'qa_fixture_simulator',
-      environment: 'qa_isolated',
+      environment: 'isolated_qa',
       isTestSimulated: true,
+      persistedToLiveKyc: false,
       kycVerified: false,
       grantsLiveAccess: false,
     });
-    expect(prisma.customerKyc.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        update: expect.objectContaining({ status: 'unverified' }),
-        create: expect.objectContaining({ status: 'unverified' }),
-      }),
-    );
-  });
-
-  it('returns TEST_SIMULATED payment fixture with zero real capture or live booking confirmation', async () => {
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    process.env.QA_ALLOWED_PHONES = '9000000001';
-    const ctrl = new QaFixturesController({} as any);
-    const res = await ctrl.simulatePayment({ user: { sub: 'c1', phone: '9000000001' } });
-    expect(res).toMatchObject({
+    expect(pay).toMatchObject({
       status: 'TEST_SIMULATED',
-      isTestSimulated: true,
+      persistedToLiveLedger: false,
       realPaymentCaptured: false,
       grantsLiveBooking: false,
     });
   });
 
-  it('getStatus returns disabled in production without leaking allowlist', async () => {
-    process.env.NODE_ENV = 'production';
-    process.env.QA_FIXTURES_ENABLED = 'true';
-    const ctrl = new QaFixturesController({} as any);
-    expect(await ctrl.getStatus({ user: { sub: 'c1', phone: '9000000001' } })).toEqual({
+  it('getStatus returns disabled on shared dev / production without leaking allowlist', () => {
+    process.env.NODE_ENV = 'development';
+    process.env.WEBSITE_SITE_NAME = 'cobuddy-customer-api-avinash';
+    const ctrl = new QaFixturesController();
+    expect(ctrl.getStatus({ user: { sub: 'qa-cust-001' } }, HEADER_SECRET)).toEqual({
       enabled: false,
       allowlisted: false,
       mode: 'disabled',
