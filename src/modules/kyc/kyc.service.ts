@@ -1,7 +1,8 @@
 import { Injectable, BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException, Logger, Optional } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { readFileSync, existsSync } from 'fs';
-import { basename, join } from 'path';
+import { basename, join, resolve, sep } from 'path';
+import type { Response } from 'express';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubmitKycDocumentDto, StartDigiLockerDto } from './dto/kyc.dto';
 import { CashfreeDigiLockerService } from './cashfree-digilocker.service';
@@ -387,6 +388,8 @@ export class KycService {
         data: { kycStatus: 'verified' },
       });
     }
+    // Keep Admin review queue synced with DigiLocker verification evidence (sandbox clearly flagged).
+    await this.syncToAdmin(customerId).catch(() => false);
 
     return {
       provider: dlStatus.provider,
@@ -464,13 +467,13 @@ export class KycService {
       const maskedDoc = docNumber.length > 4 ? `****${docNumber.slice(-4)}` : '****';
       this.logger.log(`KYC document evidence received for customer ${customerId} (type ${docType}, number ${maskedDoc}).`);
 
-      // Upsert KYC record
+      // Upsert KYC record (store masked last-4 ONLY — never persist raw Aadhaar/ID numbers)
       const kyc = await this.prisma.customerKyc.upsert({
         where: { customerId },
         create: {
           customerId,
           docType: docType as any,
-          docNumber,
+          docNumber: maskedDoc,
           legalName,
           frontDocUrl: finalFront,
           backDocUrl: finalBack,
@@ -479,7 +482,7 @@ export class KycService {
         },
         update: {
           docType: docType as any,
-          docNumber,
+          docNumber: maskedDoc,
           legalName,
           frontDocUrl: finalFront,
           backDocUrl: finalBack,
@@ -701,7 +704,15 @@ export class KycService {
   }
 
   async updateVerificationStatus(customerId: string, status: string, reason?: string) {
-    const normalizedStatus = status.toLowerCase() === 'approved' ? 'verified' : 'rejected';
+    const raw = String(status || '').trim().toLowerCase();
+    const isApproved = raw === 'approved';
+    const isResubmission = ['resubmit_required', 'request_resubmission', 'resubmission_required'].includes(raw);
+    const normalizedStatus = isApproved ? 'verified' : 'rejected';
+    const finalReason = isApproved
+      ? null
+      : isResubmission
+        ? `[RESUBMISSION_REQUIRED] ${(reason || 'Please upload clear verification documents and try again.').replace(/^\[RESUBMISSION_REQUIRED\]\s*/i, '')}`
+        : (reason || 'Verification rejected');
     const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer) {
       throw new NotFoundException(`Customer ${customerId} not found`);
@@ -716,20 +727,236 @@ export class KycService {
       where: { customerId },
       update: {
         status: normalizedStatus,
-        verifiedAt: normalizedStatus === 'verified' ? new Date() : undefined,
-        rejectionReason: normalizedStatus === 'rejected' ? (reason || 'Verification rejected') : null,
+        verifiedAt: isApproved ? new Date() : undefined,
+        rejectionReason: finalReason,
       },
       create: {
         customerId,
         docType: 'AADHAAR',
         status: normalizedStatus,
-        verifiedAt: normalizedStatus === 'verified' ? new Date() : undefined,
-        rejectionReason: normalizedStatus === 'rejected' ? (reason || 'Verification rejected') : null,
+        verifiedAt: isApproved ? new Date() : undefined,
+        rejectionReason: finalReason,
       },
     });
 
-    this.logger.log(`Customer ${customerId} KYC status updated to ${normalizedStatus} via Admin S2S.`);
-    return { success: true, customerId, status: normalizedStatus };
+    this.logger.log(`Customer ${customerId} KYC status updated to ${isResubmission ? 'resubmit_required' : normalizedStatus} via Admin S2S.`);
+    return {
+      success: true,
+      customerId,
+      status: isResubmission ? 'resubmit_required' : normalizedStatus,
+    };
+  }
+
+  private maskPhone(phone?: string | null): string | null {
+    const clean = String(phone || '').trim();
+    if (!clean) return null;
+    const digits = clean.replace(/\D/g, '');
+    if (digits.length < 4) return '••••';
+    return `••••••${digits.slice(-4)}`;
+  }
+
+  private maskStoredDocNumber(docNumber?: string | null): string | null {
+    const clean = String(docNumber || '').trim();
+    if (!clean) return null;
+    const compact = clean.replace(/[\s-]/g, '');
+    if (compact.startsWith('****')) return compact;
+    return compact.length > 4 ? `****${compact.slice(-4)}` : '****';
+  }
+
+  async persistKycUploadBytes(customerId: string, file: any): Promise<void> {
+    if (!customerId || !file?.filename || !file?.path || !this.prisma?.customerUpload?.create) return;
+    try {
+      const data = readFileSync(file.path);
+      await this.prisma.customerUpload.create({
+        data: {
+          customerId,
+          filename: file.filename,
+          originalName: String(file.originalname || file.filename).slice(0, 200),
+          mimeType: String(file.mimetype || 'application/octet-stream'),
+          size: Number(file.size || data.length),
+          data,
+          isPrivate: true,
+        },
+      });
+    } catch {
+      this.logger.warn(`Could not persist DB BYTEA backup for KYC upload ${file.filename}`);
+    }
+  }
+
+  private parseKycSlotUrl(url?: string | null): { folder: string; filename: string } | null {
+    const clean = String(url || '').trim();
+    const match = clean.match(/\/kyc\/files\/(documents|selfies|liveness)\/([^/?#]+)$/);
+    if (!match) return null;
+    return { folder: match[1], filename: basename(match[2]) };
+  }
+
+  async getReviewEvidence(customerId: string) {
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+    });
+    if (!customer) {
+      throw new NotFoundException(`Customer ${customerId} not found`);
+    }
+    const kyc = await this.findCustomerKycCompat(customerId);
+    const profileChanges = this.prisma.customerProfileChangeRequest?.findMany
+      ? await this.prisma.customerProfileChangeRequest
+          .findMany({
+            where: { applicantType: 'CUSTOMER', applicantId: customerId },
+            orderBy: { createdAt: 'desc' },
+            take: 10,
+          })
+          .catch(() => [])
+      : [];
+    const dl = kyc?.digilockerMeta && typeof kyc.digilockerMeta === 'object' ? (kyc.digilockerMeta as any) : null;
+    const isSandbox = Boolean(dl?.isSandbox || String(dl?.environment || '').toLowerCase() === 'sandbox');
+    const ageVal =
+      typeof customer.age === 'number' && Number.isFinite(customer.age)
+        ? customer.age
+        : customer.dob
+          ? computeVerifiedAgeEligibility(String(customer.dob)).ageYears
+          : null;
+
+    return {
+      applicantType: 'CUSTOMER',
+      identity: {
+        id: customer.id,
+        name: customer.name || null,
+        maskedPhone: this.maskPhone(customer.phone),
+        city: customer.city || null,
+        dob: customer.dob || null,
+        age: ageVal,
+        is18Plus: ageVal !== null ? ageVal >= 18 : null,
+        gender: customer.gender || null,
+        accountStatus: customer.accountStatus,
+        onboardingStep: customer.onboardingStep || null,
+        isOnboardingComplete: Boolean(customer.isOnboardingComplete),
+        createdAt: customer.createdAt,
+        updatedAt: customer.updatedAt,
+      },
+      profile: {
+        photoUrl: customer.photoUrl || null,
+        bio: customer.bio || null,
+        interests: Array.isArray((customer as any).interests) ? (customer as any).interests : [],
+        spokenLanguages: Array.isArray((customer as any).spokenLanguages)
+          ? (customer as any).spokenLanguages
+          : [],
+      },
+      kyc: {
+        status: kyc?.status || customer.kycStatus || 'unverified',
+        docType: kyc?.docType || null,
+        maskedDocNumber: this.maskStoredDocNumber(kyc?.docNumber),
+        legalName: kyc?.legalName || null,
+        provider: dl?.provider || (kyc?.frontDocUrl ? 'MANUAL_UPLOAD' : null),
+        environment: dl?.environment || null,
+        isSandbox,
+        verificationId: dl?.verificationId || null,
+        referenceId: dl?.referenceId || null,
+        documentFetched: Boolean(dl?.documentFetched),
+        photoFetched: Boolean(dl?.photoFetched),
+        submittedAt: kyc?.submittedAt || null,
+        verifiedAt: kyc?.verifiedAt || null,
+        rejectionReason: kyc?.rejectionReason || null,
+        hasFrontDoc: Boolean(this.parseKycSlotUrl(kyc?.frontDocUrl)),
+        hasBackDoc: Boolean(this.parseKycSlotUrl(kyc?.backDocUrl)),
+        hasSelfie: Boolean(this.parseKycSlotUrl(kyc?.selfieUrl)),
+        hasLiveness: Boolean(this.parseKycSlotUrl(kyc?.livenessUrl)),
+        mediaSlots: {
+          front: this.parseKycSlotUrl(kyc?.frontDocUrl) ? 'front' : null,
+          back: this.parseKycSlotUrl(kyc?.backDocUrl) ? 'back' : null,
+          selfie: this.parseKycSlotUrl(kyc?.selfieUrl) ? 'selfie' : null,
+          liveness: this.parseKycSlotUrl(kyc?.livenessUrl) ? 'liveness' : null,
+        },
+        livenessSummary: null,
+      },
+      location: {
+        declaredCity: customer.city || null,
+        locationAddress: customer.locationAddress || null,
+        locationPermissionGranted: Boolean(customer.locationPermissionGranted),
+        source:
+          customer.locationPermissionGranted &&
+          customer.latitude !== null &&
+          customer.latitude !== undefined &&
+          customer.longitude !== null &&
+          customer.longitude !== undefined
+            ? 'gps_profile'
+            : customer.city
+              ? 'declared'
+              : 'unavailable',
+        latitude:
+          customer.locationPermissionGranted && customer.latitude !== null && customer.latitude !== undefined
+            ? Number(Number(customer.latitude).toFixed(3))
+            : null,
+        longitude:
+          customer.locationPermissionGranted && customer.longitude !== null && customer.longitude !== undefined
+            ? Number(Number(customer.longitude).toFixed(3))
+            : null,
+        updatedAt: customer.updatedAt,
+      },
+      profileChangeRequests: (profileChanges || []).map((p: any) => ({
+        id: p.id,
+        status: p.status,
+        requestedFields: p.requestedFields,
+        previousSnapshot: p.previousSnapshot,
+        reason: p.reason || null,
+        reviewNotes: p.reviewNotes || null,
+        reviewedByName: p.reviewedByName || null,
+        faceMatchStatus: p.faceMatchStatus || null,
+        createdAt: p.createdAt,
+        decidedAt: p.decidedAt || null,
+      })),
+    };
+  }
+
+  async streamPrivateKycMedia(customerId: string, slot: string, res: Response) {
+    const kyc = await this.findCustomerKycCompat(customerId);
+    if (!kyc) throw new NotFoundException('KYC evidence not found');
+    const urlBySlot: Record<string, string | null | undefined> = {
+      front: kyc.frontDocUrl,
+      back: kyc.backDocUrl,
+      selfie: kyc.selfieUrl,
+      liveness: kyc.livenessUrl,
+    };
+    const parsed = this.parseKycSlotUrl(urlBySlot[slot]);
+    if (!parsed) throw new NotFoundException('Requested KYC media slot is not available');
+
+    const root = resolve(process.cwd(), 'uploads', 'kyc', parsed.folder);
+    const fullPath = resolve(root, parsed.filename);
+    if (!fullPath.startsWith(root + sep)) throw new NotFoundException('Invalid media path');
+
+    const ext = parsed.filename.split('.').pop()?.toLowerCase() || '';
+    const mimeMap: Record<string, string> = {
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      jfif: 'image/jpeg',
+      png: 'image/png',
+      webp: 'image/webp',
+      mp4: 'video/mp4',
+      mov: 'video/quicktime',
+    };
+
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+
+    if (existsSync(fullPath)) {
+      res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+      res.sendFile(fullPath);
+      return;
+    }
+
+    const dbBackup = await this.prisma.customerUpload
+      ?.findFirst?.({
+        where: { filename: parsed.filename, isPrivate: true },
+        select: { data: true, mimeType: true },
+      })
+      .catch(() => null);
+    if (dbBackup?.data) {
+      res.setHeader('Content-Type', dbBackup.mimeType || mimeMap[ext] || 'application/octet-stream');
+      res.send(Buffer.from(dbBackup.data));
+      return;
+    }
+
+    throw new NotFoundException('KYC media file is no longer available');
   }
 
   private async syncToAdmin(customerId: string): Promise<boolean> {
@@ -745,6 +972,8 @@ export class KycService {
       const baseUrl = adminUrl.replace(/\/+$/, '');
       const rawDocType = (kyc.docType || 'AADHAAR').toUpperCase();
       const documentType = rawDocType === 'DRIVING_LICENSE' ? 'DL' : rawDocType;
+      const dl = kyc?.digilockerMeta && typeof kyc.digilockerMeta === 'object' ? (kyc.digilockerMeta as any) : null;
+      const isSandbox = Boolean(dl?.isSandbox || String(dl?.environment || '').toLowerCase() === 'sandbox');
 
       const res = await fetch(`${baseUrl}/api/internal/verification/cases/sync`, {
         method: 'POST',
@@ -760,8 +989,18 @@ export class KycService {
           cityName: customer.city || undefined,
           documentType,
           idDocumentUrl: kyc.frontDocUrl || 'pending',
+          backDocUrl: kyc.backDocUrl || undefined,
           selfieUrl: kyc.selfieUrl || 'pending',
-          status: 'PENDING_MANUAL_REVIEW',
+          livenessUrl: kyc.livenessUrl || undefined,
+          legalName: kyc.legalName || undefined,
+          maskedDocNumber: this.maskStoredDocNumber(kyc.docNumber) || undefined,
+          provider: dl?.provider || (kyc.frontDocUrl ? 'MANUAL_UPLOAD' : undefined),
+          isSandbox,
+          verificationReference: dl?.referenceId || dl?.verificationId || undefined,
+          status:
+            kyc.status === 'verified' && !isSandbox
+              ? 'AUTO_APPROVED'
+              : 'PENDING_MANUAL_REVIEW',
         }),
         signal: AbortSignal.timeout(12000),
       });

@@ -127,6 +127,8 @@ export class KycController {
     }
     const frontDocUrl = `/api/v1/kyc/files/documents/${front.filename}`;
     const backDocUrl = back ? `/api/v1/kyc/files/documents/${back.filename}` : undefined;
+    void this.kycService.persistKycUploadBytes?.(customer.id, front);
+    if (back) void this.kycService.persistKycUploadBytes?.(customer.id, back);
     return this.kycService.submitDocument(customer.id, dto, frontDocUrl, backDocUrl);
   }
 
@@ -147,6 +149,7 @@ export class KycController {
     if (!file?.filename) throw new BadRequestException('A real selfie image file is required.');
     validateUpload(file, true);
     const selfieUrl = `/api/v1/kyc/files/selfies/${file.filename}`;
+    void this.kycService.persistKycUploadBytes?.(customer.id, file);
     return this.kycService.submitSelfie(customer.id, selfieUrl);
   }
 
@@ -167,6 +170,7 @@ export class KycController {
     if (!file?.filename) throw new BadRequestException('A real liveness video file is required.');
     validateUpload(file);
     const livenessUrl = `/api/v1/kyc/files/liveness/${file.filename}`;
+    void this.kycService.persistKycUploadBytes?.(customer.id, file);
     return this.kycService.submitLiveness(customer.id, livenessUrl);
   }
 
@@ -198,6 +202,7 @@ export class KycController {
     }
     validateUpload(file, true);
     const selfieUrl = `/api/v1/kyc/files/selfies/${file.filename}`;
+    void this.kycService.persistKycUploadBytes?.(customer.id, file);
     return this.kycService.verifyLivenessSelfie(customer.id, dto.sessionId, dto.nonce, dto.consentAccepted, selfieUrl);
   }
 

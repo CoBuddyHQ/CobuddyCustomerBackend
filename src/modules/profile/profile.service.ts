@@ -154,6 +154,13 @@ export class ProfileService {
         email: customer.email || undefined,
         city: customer.city || undefined,
         gender: customer.gender || undefined,
+        dob: customer.dob || undefined,
+        age: customer.age ?? undefined,
+        photoUrl: customer.photoUrl ?? undefined,
+        bio: customer.bio ?? undefined,
+        locationAddress: customer.locationAddress ?? undefined,
+        locationPermissionGranted: customer.locationPermissionGranted ?? undefined,
+        onboardingStep: customer.onboardingStep || undefined,
         kycStatus: customer.kycStatus,
         accountStatus: customer.accountStatus,
       }),
@@ -166,14 +173,16 @@ export class ProfileService {
       where: { id: customerId },
       data: { photoUrl },
     });
+    this.syncCustomerToAdmin(customer);
     return { photoUrl: customer.photoUrl, avatar: customer.photoUrl };
   }
 
   async deletePhoto(customerId: string) {
-    await this.prisma.customer.update({
+    const customer = await this.prisma.customer.update({
       where: { id: customerId },
       data: { photoUrl: null },
     });
+    this.syncCustomerToAdmin(customer);
     return { message: 'Photo removed' };
   }
 
@@ -221,6 +230,7 @@ export class ProfileService {
         onboardingStep: 'notification',
       },
     });
+    this.syncCustomerToAdmin(customer);
     return {
       success: true,
       message: data.skipped ? 'Location step skipped' : 'Location updated successfully',
@@ -240,6 +250,7 @@ export class ProfileService {
         onboardingStep: 'notification',
       },
     });
+    this.syncCustomerToAdmin(customer);
     return {
       success: true,
       message: 'Location step skipped',
