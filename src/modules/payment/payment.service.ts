@@ -311,7 +311,7 @@ export class PaymentService {
   private async reconcileOrderPaymentsWithProvider(
     order: CustomerRazorpayOrder,
     options: { failClosedOnError?: boolean } = {},
-  ): Promise<{ alreadyPaid: boolean; paymentId?: string }> {
+  ): Promise<{ alreadyPaid: boolean; paymentId?: string; pending?: boolean }> {
     const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
     const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
     if (!keyId || !keySecret) {
@@ -360,7 +360,12 @@ export class PaymentService {
         p.currency === order.currency,
     );
     if (!captured || typeof captured.id !== 'string') {
-      return { alreadyPaid: false };
+      // A prior authorization or unfinished payment is not proof of failure.
+      // Never create a second payable order while Razorpay may still capture this one.
+      const pending = items.some(p => p && p.order_id === order.orderId &&
+        p.amount === expectedAmountPaise && p.currency === order.currency &&
+        (p.status === 'created' || p.status === 'authorized'));
+      return { alreadyPaid: false, pending };
     }
 
     const method =
@@ -1022,7 +1027,10 @@ export class PaymentService {
     if (!order) {
       throw new NotFoundException('Payment order not found.');
     }
-    const orderIsTest = Boolean((order as any).isTestMode || isTestMode);
+    if (typeof order.isTestMode === 'boolean' && order.isTestMode !== isTestMode) {
+      throw new ConflictException('Payment order was created in a different gateway mode. Return to KoBuddy to refresh payment status.');
+    }
+    const orderIsTest = Boolean(order.isTestMode ?? isTestMode);
     const extMatch = /^EXT:([^:\s]+)/.exec(String((order as any).description || ''));
     const extId = extMatch?.[1] || '';
     const isExtOrder = Boolean(extId);
@@ -1035,7 +1043,8 @@ export class PaymentService {
 
     let prefill: { name?: string; contact?: string } = {};
     try {
-      const cust = await this.prisma.customer?.findUnique?.({
+      // Do not pass actual identity/contact details to the provider sandbox.
+      const cust = orderIsTest ? null : await this.prisma.customer?.findUnique?.({
         where: { id: customerId },
         select: { name: true, phone: true },
       });
@@ -1061,41 +1070,45 @@ export class PaymentService {
         bookingId: order.bookingId || '',
         paymentMode: orderIsTest ? 'TEST' : 'LIVE',
       },
-      method: {
-        upi: true,
-        card: true,
-        netbanking: true,
-        wallet: false,
-        emi: false,
-        paylater: false,
-      },
-      config: {
-        display: {
-          blocks: {
-            supported: {
-              name: 'Supported Payment Methods',
-              instruments: [
-                { method: 'upi' },
-                { method: 'card' },
-                { method: 'netbanking' },
-              ],
+      // Standard Checkout documents method as a string, not a map.
+      // Test mode uses provider-native default methods instead of custom display
+      // restrictions that can fail when sandbox instruments differ from live.
+      retry: { enabled: false },
+      ...(orderIsTest ? {} : {
+        config: {
+          display: {
+            blocks: {
+              supported: {
+                name: 'Supported Payment Methods',
+                instruments: [
+                  { method: 'upi' },
+                  { method: 'card' },
+                  { method: 'netbanking' },
+                ],
+              },
             },
+            sequence: ['block.supported'],
+            preferences: { show_default_blocks: false },
           },
-          sequence: ['block.supported'],
-          preferences: { show_default_blocks: false },
         },
-      },
+      }),
       theme: { color: '#D4AF37' },
     };
 
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy ${orderIsTest ? 'Test ' : ''}Checkout</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}body{background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;text-align:center}.card{width:100%;max-width:400px;margin:16px auto;background:#131929;border:1px solid rgba(212,175,55,0.28);border-radius:18px;padding:20px;overflow-wrap:break-word}.status{color:#CBD5E1;font-size:14px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;margin:10px 0}.hints{text-align:left;background:#0F172A;border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px;margin:14px 0;font-size:12px;color:#E2E8F0;line-height:1.6;overflow-wrap:anywhere}.hints code{background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:4px;font-size:11px;word-break:break-all}.actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}</style><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body><div class="card">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;letter-spacing:0.5px;padding:7px 14px;border-radius:999px;display:inline-block;margin-bottom:14px;max-width:100%">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#D4AF37;margin:6px 0;font-size:21px">KoBuddy Secure Checkout</h2><p style="font-size:20px;font-weight:800;margin:8px 0">&#8377;${this.escapeHtml(order.amount)}</p><p id="status" class="status">Opening official Razorpay Checkout...</p>${orderIsTest ? `<div class="hints"><strong>Test Methods (No Real Debit):</strong><br/>&#8226; UPI Success: <code>success@razorpay</code> &middot; Fail: <code>failure@razorpay</code><br/>&#8226; Test Card: <code>4111 1111 1111 1111</code> (any future expiry/CVV)<br/>&#8226; Net Banking: Open in Chrome/standard browser for mock bank Success/Failure page (some in-app WebView shells block bank popups).<br/>&#8226; QR scanning is unavailable in Test Mode &mdash; use UPI ID above.</div>` : ''}<div class="actions"><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:999px;padding:12px 20px;font-weight:700;cursor:pointer;font-size:14px" onclick="openCheckout()">Retry Checkout</button><a id="returnBtn" href="${this.escapeHtml(backHref + '&status=returned')}" style="display:inline-block;background:#1E293B;color:#F8FAFC;text-decoration:none;border:1px solid rgba(255,255,255,0.2);border-radius:999px;padding:11px 20px;font-weight:600;font-size:14px">Return to KoBuddy</a></div></div><script>
+    // Escape JSON for inline script context, including any stored display name.
+    const safeScriptJson = (value: unknown) => JSON.stringify(value).replace(/</g, '\\u003c');
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy ${orderIsTest ? 'Test ' : ''}Checkout</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}body{background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;text-align:center}.card{width:100%;max-width:400px;margin:16px auto;background:#131929;border:1px solid rgba(212,175,55,0.28);border-radius:18px;padding:20px;overflow-wrap:break-word}.status{color:#CBD5E1;font-size:14px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;margin:10px 0}.hints{text-align:left;background:#0F172A;border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px;margin:14px 0;font-size:12px;color:#E2E8F0;line-height:1.6;overflow-wrap:anywhere}.hints code{background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:4px;font-size:11px;word-break:break-all}.actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}</style><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body><div class="card">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;letter-spacing:0.5px;padding:7px 14px;border-radius:999px;display:inline-block;margin-bottom:14px;max-width:100%">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#D4AF37;margin:6px 0;font-size:21px">KoBuddy Secure Checkout</h2><p style="font-size:20px;font-weight:800;margin:8px 0">&#8377;${this.escapeHtml(order.amount)}</p><p id="status" class="status">Tap Open Secure Checkout to start payment.</p>${orderIsTest ? `<div class="hints"><strong>Test Methods (No Real Debit):</strong><br/>&#8226; UPI Success: <code>success@razorpay</code> &middot; Fail: <code>failure@razorpay</code><br/>&#8226; Test Card: <code>4111 1111 1111 1111</code> (any future expiry/CVV)<br/>&#8226; Net Banking: Open in Chrome/standard browser for mock bank Success/Failure page (some in-app WebView shells block bank popups).<br/>&#8226; QR scanning is unavailable in Test Mode &mdash; use UPI ID above.</div>` : ''}<div class="actions"><button id="retryBtn" style="display:inline-block;background:#D4AF37;color:#0B0E17;border:0;border-radius:999px;padding:12px 20px;font-weight:700;cursor:pointer;font-size:14px" onclick="openCheckout()">Open Secure Checkout</button><a id="returnBtn" href="${this.escapeHtml(backHref + '&status=returned')}" style="display:inline-block;background:#1E293B;color:#F8FAFC;text-decoration:none;border:1px solid rgba(255,255,255,0.2);border-radius:999px;padding:11px 20px;font-weight:600;font-size:14px">Return to KoBuddy</a></div></div><script>
 var verifying = false;
-var options = ${JSON.stringify(checkoutOptions)};
-var backBase = ${JSON.stringify(backHref)};
+var opened = false;
+var providerFailed = false;
+var handlerReceived = false;
+var options = ${safeScriptJson(checkoutOptions)};
+var backBase = ${safeScriptJson(backHref)};
 function setStatus(text, color) { var el = document.getElementById('status'); el.innerText = text; if (color) el.style.color = color; }
 function setReturn(status, paymentId) { var btn = document.getElementById('returnBtn'); btn.href = backBase + '&status=' + encodeURIComponent(status) + (paymentId ? '&paymentId=' + encodeURIComponent(paymentId) : ''); }
 options.handler = function(resp) {
-  if (verifying) return;
+  if (verifying || handlerReceived) return;
+  handlerReceived = true;
   verifying = true;
   document.getElementById('retryBtn').style.display = 'none';
   setStatus('Verifying signature and capture status with KoBuddy server...', '#F59E0B');
@@ -1124,38 +1137,42 @@ options.handler = function(resp) {
       var msg = (res.raw && res.raw.message) || payload.message || 'Verification rejected';
       setStatus('Verification failed: ' + msg, '#EF4444');
       setReturn('failed');
-      document.getElementById('retryBtn').style.display = 'inline-block';
+      document.getElementById('retryBtn').style.display = 'none';
     }
   }).catch(function() {
     verifying = false;
     setStatus('Network error verifying payment. Do not pay twice — return to KoBuddy to check status.', '#F59E0B');
     setReturn('network_error');
-    document.getElementById('retryBtn').style.display = 'inline-block';
+    document.getElementById('retryBtn').style.display = 'none';
   });
 };
 options.modal = {
   ondismiss: function() {
-    if (verifying) return;
-    setStatus('Checkout closed before payment completed. Tap Retry Checkout or return to KoBuddy.', '#F59E0B');
-    setReturn('cancelled');
-    document.getElementById('retryBtn').style.display = 'inline-block';
+    if (verifying || providerFailed || handlerReceived) return;
+    setStatus('Checkout closed or gateway could not load. Return to KoBuddy and check payment status before trying again.', '#F59E0B');
+    setReturn('returned');
+    document.getElementById('retryBtn').style.display = 'none';
   }
 };
 function openCheckout() {
+  if (opened || verifying) return;
   if (typeof Razorpay === 'undefined') {
-    setStatus('Could not load official Razorpay Checkout script. Check internet and tap Retry.', '#EF4444');
-    document.getElementById('retryBtn').style.display = 'inline-block';
+    setStatus('Could not load official Razorpay Checkout. Check internet, refresh this page or return to KoBuddy.', '#EF4444');
+    document.getElementById('retryBtn').style.display = 'none';
     return;
   }
+  opened = true;
   document.getElementById('retryBtn').style.display = 'none';
   setStatus('Opening official Razorpay Checkout...', '#CBD5E1');
+  try {
   var rzp = new Razorpay(options);
   rzp.on('payment.failed', function(e) {
+    providerFailed = true;
     var errObj = (e && e.error) || {};
     var desc = errObj.description || 'Payment was declined';
-    setStatus('Payment failed: ' + desc, '#EF4444');
+    setStatus('Payment failed: ' + desc + '. Return to KoBuddy and check status before retrying.', '#EF4444');
     setReturn('failed');
-    document.getElementById('retryBtn').style.display = 'inline-block';
+    document.getElementById('retryBtn').style.display = 'none';
     fetch(${JSON.stringify(failPath)}, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1163,8 +1180,12 @@ function openCheckout() {
     }).catch(function() {});
   });
   rzp.open();
+  } catch (err) {
+    providerFailed = true;
+    setStatus('Razorpay could not open Checkout. Return to KoBuddy and check payment status before retrying.', '#EF4444');
+    setReturn('returned');
+  }
 }
-openCheckout();
 </script></body></html>`;
   }
 
@@ -1409,6 +1430,9 @@ openCheckout();
         orderBy: { createdAt: 'desc' },
       });
       if (existingExtOrder) {
+        if (typeof existingExtOrder.isTestMode === 'boolean' && existingExtOrder.isTestMode !== isTestMode) {
+          throw new ConflictException('Previous payment belongs to a different gateway mode. Contact support before retrying.');
+        }
         if (existingExtOrder.status === 'paid') {
           throw new ConflictException(
             'This session extension has already been paid. Refresh status before retrying.',
@@ -1417,12 +1441,15 @@ openCheckout();
         // Verify provider status before reusing or replacing a prior attempt.
         const reconciled = await this.reconcileOrderPaymentsWithProvider(
           existingExtOrder,
-          { failClosedOnError: existingExtOrder.status === 'failed' },
+          { failClosedOnError: true },
         );
         if (reconciled.alreadyPaid) {
           throw new ConflictException(
             'Payment for this session extension was already captured on Razorpay. Refreshing status.',
           );
+        }
+        if (reconciled.pending && (existingExtOrder.status !== 'created' || Math.round(existingExtOrder.amount * 100) !== amountInPaise)) {
+          throw new ConflictException('Previous Razorpay payment is still processing. Refresh payment status before retrying.');
         }
         if (existingExtOrder.status === 'created') {
           if (Math.round(existingExtOrder.amount * 100) === amountInPaise) {
