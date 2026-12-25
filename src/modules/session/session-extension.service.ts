@@ -763,7 +763,19 @@ export class SessionExtensionService {
       `EXT:${ext.id} Session extension (+${ext.extraMinutes} min)`,
     );
 
-    await this.prisma.customerSessionExtension.updateMany({
+    // Reuse open order when retrying the same extension; avoid redundant version churn.
+    if (order.reused && ext.status === 'PAYMENT_PENDING' && ext.orderId === order.orderId) {
+      return {
+        paid: false,
+        reused: true,
+        extension: this.formatExtension(ext),
+        session: this.formatSessionClockPayload(session),
+        order,
+        serverTime: new Date().toISOString(),
+      };
+    }
+
+    const claimed = await this.prisma.customerSessionExtension.updateMany({
       where: {
         id: ext.id,
         status: { in: ['ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
@@ -776,9 +788,27 @@ export class SessionExtensionService {
         auditLog: this.appendAudit(ext.auditLog, 'PAYMENT_INITIATED', `CUSTOMER:${customerId}`, {
           orderId: order.orderId,
           method: 'razorpay',
+          reused: Boolean(order.reused),
         }),
       },
     });
+    if (!claimed.count) {
+      const latest = await this.prisma.customerSessionExtension.findFirst({
+        where: { id: ext.id, sessionId: session.id, customerId },
+      });
+      if (latest?.status === 'PAID') {
+        return {
+          paid: true,
+          duplicate: true,
+          extension: this.formatExtension(latest),
+          session: this.formatSessionClockPayload(session),
+          serverTime: new Date().toISOString(),
+        };
+      }
+      throw new ConflictException(
+        'Extension request status changed while initiating payment. Please refresh.',
+      );
+    }
 
     const updatedExt = {
       ...ext,
@@ -795,6 +825,7 @@ export class SessionExtensionService {
 
     return {
       paid: false,
+      reused: Boolean(order.reused),
       extension: formatted,
       session: this.formatSessionClockPayload(session),
       order,

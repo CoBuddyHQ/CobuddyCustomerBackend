@@ -379,4 +379,74 @@ describe('SessionExtensionService', () => {
       BadRequestException,
     );
   });
+
+  it('reuses open extension order without version churn and handles concurrent settlement race', async () => {
+    const ext = {
+      id: 'ext-reuse-1',
+      sessionId: 'sess-1',
+      bookingId: 'book-1',
+      customerId: 'cust-1',
+      companionId: 'comp-1',
+      extraMinutes: 30,
+      hourlyRate: 1000,
+      priceAmount: 500,
+      platformFee: 75,
+      taxAmount: 90,
+      totalPayable: 665,
+      companionEarning: 500,
+      currency: 'INR',
+      status: 'PAYMENT_PENDING',
+      orderId: 'order_ext_1',
+      currentEndTime: baseEnd,
+      proposedEndTime: new Date(baseEnd.getTime() + 30 * 60_000),
+      expiresAt: new Date(Date.now() + 180_000),
+      version: 2,
+      auditLog: [],
+    };
+    const prisma: any = {
+      customerSession: { findFirst: jest.fn().mockResolvedValue(makeSession()) },
+      customerSessionExtension: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn().mockResolvedValue(ext),
+        updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      },
+    };
+    const paymentService: any = {
+      createExtensionOrder: jest.fn().mockResolvedValue({
+        orderId: 'order_ext_1',
+        amount: 66500,
+        currency: 'INR',
+        reused: true,
+        checkoutPath: '/payments/checkout/order_ext_1?token=abc',
+      }),
+    };
+    const service = new SessionExtensionService(
+      prisma,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      paymentService,
+    );
+
+    const reusedRes = await service.initiateOrPayExtension('cust-1', 'sess-1', 'ext-reuse-1', 'razorpay');
+    expect(reusedRes.paid).toBe(false);
+    expect((reusedRes as any).reused).toBe(true);
+    expect(prisma.customerSessionExtension.updateMany).not.toHaveBeenCalled();
+
+    // If order changed and concurrent payment settled first, updateMany returns 0 -> return paid:true
+    paymentService.createExtensionOrder.mockResolvedValue({
+      orderId: 'order_ext_2',
+      amount: 66500,
+      currency: 'INR',
+      reused: false,
+      checkoutPath: '/payments/checkout/order_ext_2?token=def',
+    });
+    prisma.customerSessionExtension.findFirst
+      .mockResolvedValueOnce(ext)
+      .mockResolvedValueOnce({ ...ext, status: 'PAID', paymentId: 'pay_race_1' });
+    const raceRes = await service.initiateOrPayExtension('cust-1', 'sess-1', 'ext-reuse-1', 'razorpay');
+    expect(raceRes.paid).toBe(true);
+    expect((raceRes as any).duplicate).toBe(true);
+  });
 });

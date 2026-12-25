@@ -1,6 +1,7 @@
 import * as crypto from 'crypto';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   ServiceUnavailableException,
   ValidationPipe,
@@ -473,5 +474,93 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     expect(type).toHaveBeenCalledWith('text/html; charset=utf-8');
     expect(send).toHaveBeenCalledWith(html);
     expect(out).toBe('sent');
+  });
+
+  it('reuses open extension order on retry and blocks creating a second order once paid', async () => {
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue({
+          orderId: 'order_ext_open_1',
+          bookingId: 'bk-1',
+          customerId: 'cust-1',
+          amount: 665,
+          currency: 'INR',
+          status: 'created',
+          isTestMode: true,
+          description: 'EXT:ext-1 Session extension (+30 min)',
+        }),
+        create: jest.fn(),
+        updateMany: jest.fn(),
+      },
+    };
+    const service = new PaymentService(prisma);
+    const reused = await service.createExtensionOrder(
+      'cust-1',
+      'ext-1',
+      665,
+      'bk-1',
+      'EXT:ext-1 Session extension (+30 min)',
+    );
+    expect(reused.orderId).toBe('order_ext_open_1');
+    expect(reused.reused).toBe(true);
+    expect(reused.checkoutPath).toContain('/payments/checkout/order_ext_open_1?token=');
+    expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+
+    prisma.customerRazorpayOrder.findFirst.mockResolvedValue({
+      orderId: 'order_ext_paid_1',
+      bookingId: 'bk-1',
+      customerId: 'cust-1',
+      amount: 665,
+      currency: 'INR',
+      status: 'paid',
+      description: 'EXT:ext-1 Session extension (+30 min)',
+    });
+    await expect(
+      service.createExtensionOrder('cust-1', 'ext-1', 665, 'bk-1', 'EXT:ext-1 Session extension (+30 min)'),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('flags delayed extension capture as REFUND REQUIRED and renders extension checkout return link', async () => {
+    const order = {
+      orderId: 'order_ext_late_1',
+      bookingId: 'bk-1',
+      customerId: 'cust-1',
+      amount: 665,
+      currency: 'INR',
+      status: 'created',
+      isTestMode: true,
+      description: 'EXT:ext-99 Session extension (+30 min)',
+    };
+    const tx: any = {
+      customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn() },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue(order),
+      },
+      customer: { findUnique: jest.fn().mockResolvedValue({ name: 'Priyanka', phone: '+919999999999' }) },
+    };
+    const extService: any = {
+      settlePaidExtensionInTx: jest.fn().mockResolvedValue({ applied: false, extensionId: 'ext-99', bookingId: 'bk-1' }),
+    };
+    const service = new PaymentService(prisma, undefined, extService);
+
+    const processed = await (service as any).settleCapturedPayment(tx, order, 'pay_late_99', 'upi');
+    expect(processed).toBe(true);
+    expect(tx.customerTransaction.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'pending',
+          description: expect.stringContaining('[REFUND REQUIRED] Delayed capture after session extension expired/closed'),
+        }),
+      }),
+    );
+
+    const token = (service as any).createCheckoutSessionToken('order_ext_late_1', 'cust-1');
+    const html = await service.renderHostedCheckoutHtml('order_ext_late_1', token);
+    expect(html).toContain('type=extension&amp;extensionId=ext-99');
+    expect(html).toContain('Session extension payment verified!');
+    expect(html).toContain('Chrome/standard browser');
   });
 });

@@ -1,6 +1,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   NotFoundException,
   ForbiddenException,
   Logger,
@@ -73,6 +74,7 @@ async function createProviderOrder(
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
   private readonly createOrderLocks = new Map<string, Promise<any>>();
+  private readonly createExtensionOrderLocks = new Map<string, Promise<any>>();
   private refundReconcileRunning = false;
 
   constructor(
@@ -343,8 +345,9 @@ export class PaymentService {
     const isExtOrder = Boolean(extId);
 
     let bookingPaymentLinked = true;
+    let extApplied = true;
     if (isExtOrder && extId && this.sessionExtensionService) {
-      await this.sessionExtensionService.settlePaidExtensionInTx(
+      const extResult = await this.sessionExtensionService.settlePaidExtensionInTx(
         tx,
         extId,
         order.customerId,
@@ -352,6 +355,7 @@ export class PaymentService {
         paymentId,
         paymentMethod,
       );
+      extApplied = extResult?.applied !== false;
     } else if (isTipOrder && tipSessionId) {
       await tx.customerSession?.updateMany?.({
         where: { id: tipSessionId, customerId: order.customerId },
@@ -394,9 +398,11 @@ export class PaymentService {
       .catch(() => null);
 
     if (!existingTx) {
-      if (!bookingPaymentLinked) {
+      if (!bookingPaymentLinked || (isExtOrder && !extApplied)) {
         this.logger.warn(
-          `Delayed capture recorded for non-payable/cancelled booking ${order.bookingId} (payment=${paymentId}) — queued for refund reconciliation.`,
+          isExtOrder && !extApplied
+            ? `Delayed capture recorded for expired/closed extension ${extId} (payment=${paymentId}) — queued for refund reconciliation.`
+            : `Delayed capture recorded for non-payable/cancelled booking ${order.bookingId} (payment=${paymentId}) — queued for refund reconciliation.`,
         );
       }
       await tx.customerTransaction.create({
@@ -406,9 +412,11 @@ export class PaymentService {
           type: txType,
           amount: order.amount,
           description: isExtOrder
-            ? isTestOrder
-              ? '[TEST MODE] Session extension payment (no real charge)'
-              : 'Captured session extension payment'
+            ? !extApplied
+              ? `${isTestOrder ? '[TEST MODE] ' : ''}[REFUND REQUIRED] Delayed capture after session extension expired/closed`
+              : isTestOrder
+                ? '[TEST MODE] Session extension payment (no real charge)'
+                : 'Captured session extension payment'
             : isTipOrder
             ? isTestOrder
               ? '[TEST MODE] Gratuity tip (no real charge)'
@@ -426,7 +434,15 @@ export class PaymentService {
           referenceId: paymentId,
           creditBucket: isExtOrder || isTipOrder || order.bookingId ? null : isTestOrder ? 'test' : 'paid',
           isTestMode: isTestOrder,
-          status: isExtOrder || isTipOrder ? 'completed' : bookingPaymentLinked ? 'completed' : 'pending',
+          status: isExtOrder
+            ? extApplied
+              ? 'completed'
+              : 'pending'
+            : isTipOrder
+              ? 'completed'
+              : bookingPaymentLinked
+                ? 'completed'
+                : 'pending',
         } as any,
       });
     }
@@ -920,8 +936,11 @@ export class PaymentService {
       throw new NotFoundException('Payment order not found.');
     }
     const orderIsTest = Boolean((order as any).isTestMode || isTestMode);
+    const extMatch = /^EXT:([^:\s]+)/.exec(String((order as any).description || ''));
+    const extId = extMatch?.[1] || '';
+    const isExtOrder = Boolean(extId);
     const deepLinkBase = 'cobuddy://payment/result';
-    const backHref = `${deepLinkBase}?orderId=${encodeURIComponent(order.orderId)}&bookingId=${encodeURIComponent(order.bookingId || '')}`;
+    const backHref = `${deepLinkBase}?orderId=${encodeURIComponent(order.orderId)}&bookingId=${encodeURIComponent(order.bookingId || '')}${isExtOrder ? `&type=extension&extensionId=${encodeURIComponent(extId)}` : ''}`;
 
     if (order.status === 'paid') {
       return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy Payment Verified</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}</style></head><body style="background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;text-align:center"><div style="width:100%;max-width:400px;background:#131929;border:1px solid #10B981;border-radius:18px;padding:24px;overflow-wrap:break-word">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;padding:6px 12px;border-radius:999px;display:inline-block;margin-bottom:12px">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#10B981;margin:8px 0">Payment Verified</h2><p style="color:#CBD5E1;font-size:14px;overflow-wrap:anywhere">Order ${this.escapeHtml(order.orderId)} is already paid.</p><a href="${this.escapeHtml(backHref + '&status=paid')}" style="display:inline-block;margin-top:16px;background:#D4AF37;color:#0B0E17;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:999px">Return to KoBuddy</a></div></body></html>`;
@@ -982,7 +1001,7 @@ export class PaymentService {
       theme: { color: '#D4AF37' },
     };
 
-    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy ${orderIsTest ? 'Test ' : ''}Checkout</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}body{background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;text-align:center}.card{width:100%;max-width:400px;margin:16px auto;background:#131929;border:1px solid rgba(212,175,55,0.28);border-radius:18px;padding:20px;overflow-wrap:break-word}.status{color:#CBD5E1;font-size:14px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;margin:10px 0}.hints{text-align:left;background:#0F172A;border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px;margin:14px 0;font-size:12px;color:#E2E8F0;line-height:1.6;overflow-wrap:anywhere}.hints code{background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:4px;font-size:11px;word-break:break-all}.actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}</style><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body><div class="card">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;letter-spacing:0.5px;padding:7px 14px;border-radius:999px;display:inline-block;margin-bottom:14px;max-width:100%">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#D4AF37;margin:6px 0;font-size:21px">KoBuddy Secure Checkout</h2><p style="font-size:20px;font-weight:800;margin:8px 0">&#8377;${this.escapeHtml(order.amount)}</p><p id="status" class="status">Opening official Razorpay Checkout...</p>${orderIsTest ? `<div class="hints"><strong>Test Methods (No Real Debit):</strong><br/>&#8226; UPI Success: <code>success@razorpay</code> &middot; Fail: <code>failure@razorpay</code><br/>&#8226; Test Card: <code>4111 1111 1111 1111</code> (any future expiry/CVV)<br/>&#8226; Net Banking: Choose any test bank &rarr; Success/Failure<br/>&#8226; QR scanning is unavailable in Test Mode &mdash; use UPI ID above.</div>` : ''}<div class="actions"><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:999px;padding:12px 20px;font-weight:700;cursor:pointer;font-size:14px" onclick="openCheckout()">Retry Checkout</button><a id="returnBtn" href="${this.escapeHtml(backHref + '&status=returned')}" style="display:inline-block;background:#1E293B;color:#F8FAFC;text-decoration:none;border:1px solid rgba(255,255,255,0.2);border-radius:999px;padding:11px 20px;font-weight:600;font-size:14px">Return to KoBuddy</a></div></div><script>
+    return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy ${orderIsTest ? 'Test ' : ''}Checkout</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}body{background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:16px;text-align:center}.card{width:100%;max-width:400px;margin:16px auto;background:#131929;border:1px solid rgba(212,175,55,0.28);border-radius:18px;padding:20px;overflow-wrap:break-word}.status{color:#CBD5E1;font-size:14px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word;margin:10px 0}.hints{text-align:left;background:#0F172A;border:1px solid rgba(245,158,11,0.35);border-radius:12px;padding:12px;margin:14px 0;font-size:12px;color:#E2E8F0;line-height:1.6;overflow-wrap:anywhere}.hints code{background:rgba(255,255,255,0.08);padding:1px 4px;border-radius:4px;font-size:11px;word-break:break-all}.actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:16px}</style><script src="https://checkout.razorpay.com/v1/checkout.js"></script></head><body><div class="card">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;letter-spacing:0.5px;padding:7px 14px;border-radius:999px;display:inline-block;margin-bottom:14px;max-width:100%">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#D4AF37;margin:6px 0;font-size:21px">KoBuddy Secure Checkout</h2><p style="font-size:20px;font-weight:800;margin:8px 0">&#8377;${this.escapeHtml(order.amount)}</p><p id="status" class="status">Opening official Razorpay Checkout...</p>${orderIsTest ? `<div class="hints"><strong>Test Methods (No Real Debit):</strong><br/>&#8226; UPI Success: <code>success@razorpay</code> &middot; Fail: <code>failure@razorpay</code><br/>&#8226; Test Card: <code>4111 1111 1111 1111</code> (any future expiry/CVV)<br/>&#8226; Net Banking: Open in Chrome/standard browser for mock bank Success/Failure page (some in-app WebView shells block bank popups).<br/>&#8226; QR scanning is unavailable in Test Mode &mdash; use UPI ID above.</div>` : ''}<div class="actions"><button id="retryBtn" style="display:none;background:#D4AF37;color:#0B0E17;border:0;border-radius:999px;padding:12px 20px;font-weight:700;cursor:pointer;font-size:14px" onclick="openCheckout()">Retry Checkout</button><a id="returnBtn" href="${this.escapeHtml(backHref + '&status=returned')}" style="display:inline-block;background:#1E293B;color:#F8FAFC;text-decoration:none;border:1px solid rgba(255,255,255,0.2);border-radius:999px;padding:11px 20px;font-weight:600;font-size:14px">Return to KoBuddy</a></div></div><script>
 var verifying = false;
 var options = ${JSON.stringify(checkoutOptions)};
 var backBase = ${JSON.stringify(backHref)};
@@ -1005,6 +1024,9 @@ options.handler = function(resp) {
     if (res.ok && payload.bookingStatus === 'confirmed') {
       setStatus('Payment verified & booking confirmed! (' + (payload.paymentId || '') + ')', '#10B981');
       setReturn('confirmed', payload.paymentId);
+    } else if (res.ok && payload.extensionId) {
+      setStatus('Session extension payment verified! (' + (payload.paymentId || '') + ') Return to KoBuddy to sync timers.', '#10B981');
+      setReturn('paid', payload.paymentId);
     } else if (res.ok && payload.bookingStatus === 'reconciliation_required') {
       setStatus('Payment captured; booking confirmation is pending reconciliation. Please return to KoBuddy.', '#F59E0B');
       setReturn('reconciliation_required', payload.paymentId);
@@ -1254,12 +1276,93 @@ openCheckout();
     bookingId: string,
     description: string,
   ) {
+    const lockKey = `${customerId}:${extId}`;
+    const inflight = this.createExtensionOrderLocks.get(lockKey);
+    if (inflight) {
+      return inflight;
+    }
+    const work = this.createExtensionOrderInternal(
+      customerId,
+      extId,
+      amount,
+      bookingId,
+      description,
+    ).finally(() => {
+      if (this.createExtensionOrderLocks.get(lockKey) === work) {
+        this.createExtensionOrderLocks.delete(lockKey);
+      }
+    });
+    this.createExtensionOrderLocks.set(lockKey, work);
+    return work;
+  }
+
+  private async createExtensionOrderInternal(
+    customerId: string,
+    extId: string,
+    amount: number,
+    bookingId: string,
+    description: string,
+  ) {
     const extAmount = Math.round(Number(amount) * 100) / 100;
     if (!Number.isFinite(extAmount) || extAmount < 1 || extAmount > 100000) {
       throw new BadRequestException('Extension payment amount is invalid.');
     }
     const { keyId, isTestMode, mode } = this.getGatewayMode();
     const amountInPaise = Math.round(extAmount * 100);
+    const extPrefix = `EXT:${extId} `;
+
+    // Prevent duplicate payable orders for the same extension on double-tap/retry.
+    if (this.prisma.customerRazorpayOrder?.findFirst) {
+      const existingExtOrder = await this.prisma.customerRazorpayOrder.findFirst({
+        where: {
+          customerId,
+          bookingId,
+          description: { startsWith: extPrefix },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (existingExtOrder) {
+        if (existingExtOrder.status === 'paid') {
+          throw new ConflictException(
+            'This session extension has already been paid. Refresh status before retrying.',
+          );
+        }
+        if (existingExtOrder.status === 'created') {
+          if (Math.round(existingExtOrder.amount * 100) === amountInPaise) {
+            const reusedToken = this.createCheckoutSessionToken(
+              existingExtOrder.orderId,
+              customerId,
+            );
+            return {
+              keyId,
+              orderId: existingExtOrder.orderId,
+              amount: amountInPaise,
+              currency: existingExtOrder.currency || 'INR',
+              extensionId: extId,
+              reused: true,
+              isTestMode: Boolean((existingExtOrder as any).isTestMode ?? isTestMode),
+              mode: Boolean((existingExtOrder as any).isTestMode ?? isTestMode)
+                ? 'test'
+                : 'live',
+              testModeLabel: Boolean((existingExtOrder as any).isTestMode ?? isTestMode)
+                ? TEST_MODE_BANNER
+                : null,
+              checkoutPath: `/payments/checkout/${encodeURIComponent(existingExtOrder.orderId)}?token=${encodeURIComponent(reusedToken)}`,
+            };
+          }
+          await this.prisma.customerRazorpayOrder.updateMany?.({
+            where: {
+              customerId,
+              bookingId,
+              status: 'created',
+              description: { startsWith: extPrefix },
+            },
+            data: { status: 'failed', failureReason: 'Extension amount updated' },
+          });
+        }
+      }
+    }
+
     const receipt = `ext_${crypto.randomUUID().replace(/-/g, '').slice(0, 30)}`;
 
     let rzpOrder: ProviderOrder;
@@ -1311,6 +1414,7 @@ openCheckout();
       amount: amountInPaise,
       currency: 'INR',
       extensionId: extId,
+      reused: false,
       isTestMode,
       mode,
       testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
