@@ -523,3 +523,11 @@ npm run lint
 * **Updated (`25ccdde`, deploy `51763223294`)**: Removed silent `original_payment` → simulated `CoBuddy Credits` fallback in `BookingService.cancelBooking()` so unconfigured/failed provider refunds always stay honestly `pending_retry`. Local `azure-config` template flipped to `ALLOW_SIMULATED_PAYMENTS=false`.
 * **Tests**: `44/44` suites (`284/284` tests) **PASS**, `nest build=0`.
 * **Paired Releases**: [Customer v1.0.65](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.65) (`51760605682`, ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`) · [Companion v1.0.125](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.125) (`51760615699`, ARM64 `58.03 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`).
+
+---
+
+## 28. December 25, 2026 (Batch 18) — Hardened Isolated QA Guards & Live Razorpay Test Checkout PASS
+
+* **Deployed (`7e464f7`, run `51766186945` success)**: Hardened `qa-fixture.util.ts` (`QA_ENVIRONMENT=isolated_qa`, shared Azure dev denied, distinct `QA_ISOLATED_DATABASE_URL`, `>=16`-char `QA_FIXTURE_HEADER_SECRET`, `QA_ALLOWED_USER_IDS` with zero fallback to `OTP_TEST_ALLOWED_PHONES`, zero live KYC/ledger writes). Live `/health` `200`, `/api/v1/qa/status` `401`.
+* **Live Razorpay Test Proof**: ₹1,329 order `order_UGEzdd45w706fo` (`paid`, `pay_UGF0GlnBCrbvtJ`, `captured=True`, zero real charge) + extension `order_UGFDgEHIWj4ZCg` live Test Checkout.
+* **Paired Releases**: [Customer v1.0.67](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.67) (ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`) · [Companion v1.0.127](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.127) (ARM64 `58.03 MB` / x86_64 `63.30 MB` / Universal `165.66 MB`).
