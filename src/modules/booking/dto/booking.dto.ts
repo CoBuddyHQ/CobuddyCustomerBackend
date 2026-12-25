@@ -154,6 +154,11 @@ export class CreateBookingDto {
   @Min(0)
   @IsOptional()
   quotedTotalAmount?: number;
+
+  @ApiPropertyOptional({ enum: ['book_now', 'scheduled'], description: 'Explicit booking mode chosen in Discover' })
+  @IsOptional()
+  @IsIn(['book_now', 'scheduled'])
+  bookingMode?: 'book_now' | 'scheduled';
 }
 
 export class BookingPriceQuoteDto {

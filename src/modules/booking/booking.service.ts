@@ -29,6 +29,12 @@ import {
 import { InternalStatusUpdateDto } from './dto/internal-status-update.dto';
 import { ACTIVITY_MULTIPLIERS } from '../../common/constants/activity-catalog';
 import {
+  evaluateBookingTiming,
+  hasSessionGapConflict,
+  resolveBookingPolicy,
+  type ComputedBookingTiming,
+} from './booking-policy.util';
+import {
   computeCapturedAmountBreakdownPaise,
   computeTierPercent,
   getRefundPolicyTiers,
@@ -560,6 +566,18 @@ export class BookingService {
     const timeStr = dto.time;
     const activityTitle = dto.activityName;
     const liveBundle = pricing._bundle;
+    const bookingPolicy = resolveBookingPolicy(liveBundle?.systemConfig);
+    const timingEval = evaluateBookingTiming(
+      startDate,
+      new Date(),
+      bookingPolicy,
+      (dto as any).bookingMode,
+    );
+    if (!timingEval.ok) {
+      throw new BadRequestException(timingEval.message);
+    }
+    const bookingTiming = timingEval.timing;
+
     const maxDaily = Number(liveBundle?.appConfig?.maxDailyBookingsPerUser);
     if (Number.isFinite(maxDaily) && maxDaily > 0 && this.prisma.customerBooking?.count) {
       const dayStart = new Date();
@@ -578,8 +596,10 @@ export class BookingService {
       }
     }
 
-    // Double-booking conflict check — return 409 Conflict if companion already booked or scheduled unavailable
+    // Double-booking conflict check with EXACT total gap between sessions (default 30 min TOTAL, not 60).
     const proposedEnd = new Date(startDate.getTime() + durationHours * 60 * 60 * 1000);
+    const gapMinutes = bookingPolicy.betweenSessionGapMinutes;
+    const gapMs = gapMinutes * 60 * 1000;
     const enforceConflictCheck =
       liveBundle?.systemConfig?.booking?.overlappingSessionConflictDetection !== false;
     const exactConflict = enforceConflictCheck
@@ -601,8 +621,8 @@ export class BookingService {
           companionId: dto.companionId,
           status: { in: ['accepted', 'confirmed', 'in_progress'] },
           date: {
-            gte: new Date(startDate.getTime() - 10 * 60 * 60 * 1000),
-            lt: proposedEnd,
+            gte: new Date(startDate.getTime() - (10 * 60 * 60 * 1000 + gapMs)),
+            lt: new Date(proposedEnd.getTime() + gapMs),
           },
         },
         select: { id: true, date: true, durationHours: true },
@@ -610,28 +630,47 @@ export class BookingService {
       hasOverlapConflict = candidateActive.some((b: any) => {
         const bStart = new Date(b.date).getTime();
         const bEnd = bStart + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
-        return bStart < proposedEnd.getTime() && bEnd > startDate.getTime();
+        return hasSessionGapConflict(
+          startDate.getTime(),
+          proposedEnd.getTime(),
+          bStart,
+          bEnd,
+          gapMinutes,
+        );
       });
     }
 
     if (hasOverlapConflict) {
       throw new ConflictException(
-        'Companion already has a confirmed session during this time window (409 Conflict)',
+        `Companion already has a confirmed session within the required ${gapMinutes}-minute gap window (409 Conflict)`,
       );
     }
 
-    // Recheck live companion availability schedule & vacation/overrides before creating booking
+    // Fail-closed live availability check for Book Now (and vacation/override check for Scheduled).
     if (this.companionClient?.getCompanionAvailability) {
+      let availFailed = false;
       const availRes = await this.companionClient
         .getCompanionAvailability(dto.companionId, {
           startDate: dto.date,
           days: 1,
           durationHours,
         })
-        .catch(() => null);
+        .catch(() => {
+          availFailed = true;
+          return null;
+        });
+      if (availFailed || !availRes) {
+        throw new ServiceUnavailableException(
+          'Unable to verify companion availability right now. Please try again shortly.',
+        );
+      }
       const dayEntry = Array.isArray(availRes?.days) ? availRes.days[0] : null;
       if (dayEntry) {
-        if (['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'].includes(dayEntry.status)) {
+        const blockedStatuses =
+          bookingTiming.bookingMode === 'book_now'
+            ? ['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots']
+            : ['vacation', 'blocked_date', 'day_off', 'no_slots'];
+        if (blockedStatuses.includes(dayEntry.status)) {
           throw new ConflictException(
             dayEntry.reason || 'Selected time slot is no longer available.',
           );
@@ -668,9 +707,14 @@ export class BookingService {
         await this.notifyCompanionBackendOfNewBooking(
           existingDuplicate,
           customerId,
+          bookingTiming,
         );
       return {
         ...this.buildBookingResponse(existingDuplicate),
+        bookingMode: bookingTiming.bookingMode,
+        acceptExpiresAt: bookingTiming.acceptExpiresAt.toISOString(),
+        paymentHoldMinutes: bookingTiming.paymentHoldMinutes,
+        betweenSessionGapMinutes: gapMinutes,
         companionRequestStatus: companionRequestStatus ? 'sent' : 'unavailable',
       };
     }
@@ -753,7 +797,7 @@ export class BookingService {
     // Return the dispatch outcome so the app cannot claim the companion received
     // the request when the cross-service call failed.
     const companionRequestStatus =
-      await this.notifyCompanionBackendOfNewBooking(booking, customerId);
+      await this.notifyCompanionBackendOfNewBooking(booking, customerId, bookingTiming);
 
     // S2S Sync to Admin Backend
     if (this.companionClient) {
@@ -773,6 +817,10 @@ export class BookingService {
 
     return {
       ...this.buildBookingResponse(booking),
+      bookingMode: bookingTiming.bookingMode,
+      acceptExpiresAt: bookingTiming.acceptExpiresAt.toISOString(),
+      paymentHoldMinutes: bookingTiming.paymentHoldMinutes,
+      betweenSessionGapMinutes: gapMinutes,
       companionRequestStatus: companionRequestStatus ? 'sent' : 'unavailable',
     };
   }
@@ -2608,6 +2656,7 @@ export class BookingService {
   private async notifyCompanionBackendOfNewBooking(
     booking: any,
     customerId: string,
+    timing?: ComputedBookingTiming,
   ): Promise<boolean> {
     const [customer, completedSessions] = await Promise.all([
       this.prisma.customer.findUnique({
@@ -2670,7 +2719,12 @@ export class BookingService {
       language: preferredLanguage,
       estimatedEarning: booking.baseTotal,
       customerNote: booking.specialInstructions || undefined,
-      expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+      bookingMode: timing?.bookingMode ?? 'scheduled',
+      paymentHoldMinutes: timing?.paymentHoldMinutes ?? 30,
+      expiresAt: (
+        timing?.acceptExpiresAt ??
+        new Date(Date.now() + 15 * 60 * 1000)
+      ).toISOString(),
     };
 
     if (this.companionClient) {
