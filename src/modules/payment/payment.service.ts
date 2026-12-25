@@ -665,38 +665,67 @@ export class PaymentService {
     const amountInPaise = Math.round(amount * 100);
     const { keyId, isTestMode, mode } = this.getGatewayMode();
 
-    // Reuse active open order for this booking+amount to prevent duplicate orders on double-tap/reopen.
+    // Check latest order for this booking FIRST: never issue a second payable order
+    // while a prior order is already paid, captured on Razorpay, or authorized/pending.
     if (this.prisma.customerRazorpayOrder?.findFirst) {
-      const openOrder = await this.prisma.customerRazorpayOrder.findFirst({
-        where: { customerId, bookingId, status: 'created' },
+      const latestOrder = await this.prisma.customerRazorpayOrder.findFirst({
+        where: { customerId, bookingId },
         orderBy: { createdAt: 'desc' },
       });
-      if (openOrder) {
-        if (Math.round(openOrder.amount * 100) === amountInPaise) {
-          const checkoutToken = this.createCheckoutSessionToken(
-            openOrder.orderId,
-            customerId,
+      if (latestOrder) {
+        if (latestOrder.status === 'paid') {
+          throw new ConflictException(
+            'Payment for this booking was already captured. Refresh status instead of paying again.',
           );
-          return {
-            keyId,
-            orderId: openOrder.orderId,
-            amount: amountInPaise,
-            currency: openOrder.currency || 'INR',
-            receipt: openOrder.receipt,
-            description:
-              openOrder.description || `Booking: ${booking.activityName}`,
-            reused: true,
-            isTestMode,
-            mode,
-            testModeLabel: isTestMode ? TEST_MODE_BANNER : null,
-            checkoutPath: `/payments/checkout/${encodeURIComponent(openOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
-          };
         }
-        // Booking price changed since the previous unpaid order — mark stale order failed.
-        await this.prisma.customerRazorpayOrder.updateMany?.({
-          where: { customerId, bookingId, status: 'created' },
-          data: { status: 'failed', failureReason: 'Booking price updated' },
-        });
+        const reconciled = await this.reconcileOrderPaymentsWithProvider(
+          latestOrder,
+          { failClosedOnError: latestOrder.status === 'failed' },
+        );
+        if (reconciled.alreadyPaid) {
+          throw new ConflictException(
+            'Payment for this booking was already captured on Razorpay. Refreshing status.',
+          );
+        }
+        if (reconciled.pending && latestOrder.status !== 'created') {
+          throw new ConflictException(
+            'A payment for this booking is still pending confirmation with Razorpay. Check status before retrying.',
+          );
+        }
+        if (latestOrder.status === 'created') {
+          if (Math.round(latestOrder.amount * 100) === amountInPaise) {
+            const checkoutToken = this.createCheckoutSessionToken(
+              latestOrder.orderId,
+              customerId,
+            );
+            return {
+              keyId,
+              orderId: latestOrder.orderId,
+              amount: amountInPaise,
+              currency: latestOrder.currency || 'INR',
+              receipt: latestOrder.receipt,
+              description:
+                latestOrder.description || `Booking: ${booking.activityName}`,
+              reused: true,
+              isTestMode: Boolean((latestOrder as any).isTestMode ?? isTestMode),
+              mode: Boolean((latestOrder as any).isTestMode ?? isTestMode) ? 'test' : 'live',
+              testModeLabel: Boolean((latestOrder as any).isTestMode ?? isTestMode)
+                ? TEST_MODE_BANNER
+                : null,
+              checkoutPath: `/payments/checkout/${encodeURIComponent(latestOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
+            };
+          }
+          if (reconciled.pending) {
+            throw new ConflictException(
+              'A payment attempt is pending with Razorpay for the previous amount. Check status before retrying.',
+            );
+          }
+          // Booking price changed and no captured/pending payment exists — mark stale order failed.
+          await this.prisma.customerRazorpayOrder.updateMany?.({
+            where: { customerId, bookingId, status: 'created' },
+            data: { status: 'failed', failureReason: 'Booking price updated' },
+          });
+        }
       }
     }
 
@@ -901,28 +930,41 @@ export class PaymentService {
   }
 
   async getOrderStatus(customerId: string, orderId: string) {
-    const order = await this.prisma.customerRazorpayOrder.findFirst({
+    let order = await this.prisma.customerRazorpayOrder.findFirst({
       where: { orderId, customerId },
-      select: {
-        orderId: true,
-        paymentId: true,
-        bookingId: true,
-        status: true,
-        amount: true,
-        currency: true,
-        isTestMode: true,
-        paymentMethod: true,
-        failureReason: true,
-        createdAt: true,
-        updatedAt: true,
-      },
     });
     if (!order) throw new BadRequestException('Order not found');
-    return order;
+    let providerPending = false;
+    if (order.status !== 'paid') {
+      const reconciled = await this.reconcileOrderPaymentsWithProvider(order, {
+        failClosedOnError: false,
+      });
+      providerPending = Boolean(reconciled.pending);
+      if (reconciled.alreadyPaid) {
+        const refreshed = await this.prisma.customerRazorpayOrder.findFirst({
+          where: { orderId, customerId },
+        });
+        if (refreshed) order = refreshed;
+      }
+    }
+    return {
+      orderId: order.orderId,
+      paymentId: order.paymentId,
+      bookingId: order.bookingId,
+      status: order.status,
+      amount: order.amount,
+      currency: order.currency,
+      isTestMode: order.isTestMode,
+      paymentMethod: order.paymentMethod,
+      failureReason: order.failureReason,
+      providerPending,
+      createdAt: order.createdAt,
+      updatedAt: order.updatedAt,
+    };
   }
 
   async getLatestBookingOrder(customerId: string, bookingId: string) {
-    const booking = await this.prisma.customerBooking.findFirst({
+    let booking = await this.prisma.customerBooking.findFirst({
       where: { id: bookingId, customerId },
       select: {
         id: true,
@@ -933,32 +975,60 @@ export class PaymentService {
       },
     });
     if (!booking) throw new NotFoundException('Booking not found');
-    const order = this.prisma.customerRazorpayOrder?.findFirst
+    let order = this.prisma.customerRazorpayOrder?.findFirst
       ? await this.prisma.customerRazorpayOrder.findFirst({
           where: { bookingId: booking.id, customerId },
           orderBy: { createdAt: 'desc' },
-          select: {
-            orderId: true,
-            paymentId: true,
-            bookingId: true,
-            status: true,
-            amount: true,
-            currency: true,
-            isTestMode: true,
-            paymentMethod: true,
-            failureReason: true,
-            createdAt: true,
-            updatedAt: true,
-          },
         })
       : null;
+    let providerPending = false;
+    if (order && order.status !== 'paid') {
+      const reconciled = await this.reconcileOrderPaymentsWithProvider(order, {
+        failClosedOnError: false,
+      });
+      providerPending = Boolean(reconciled.pending);
+      if (reconciled.alreadyPaid) {
+        const [refreshedBooking, refreshedOrder] = await Promise.all([
+          this.prisma.customerBooking.findFirst({
+            where: { id: bookingId, customerId },
+            select: {
+              id: true,
+              status: true,
+              paymentStatus: true,
+              paymentMode: true,
+              totalAmount: true,
+            },
+          }),
+          this.prisma.customerRazorpayOrder.findFirst({
+            where: { orderId: order.orderId, customerId },
+          }),
+        ]);
+        if (refreshedBooking) booking = refreshedBooking;
+        if (refreshedOrder) order = refreshedOrder;
+      }
+    }
     return {
       bookingId: booking.id,
       bookingStatus: booking.status,
       paymentStatus: booking.paymentStatus,
       paymentMode: booking.paymentMode ?? null,
       totalAmount: booking.totalAmount,
-      order: order ?? null,
+      providerPending,
+      order: order
+        ? {
+            orderId: order.orderId,
+            paymentId: order.paymentId,
+            bookingId: order.bookingId,
+            status: order.status,
+            amount: order.amount,
+            currency: order.currency,
+            isTestMode: order.isTestMode,
+            paymentMethod: order.paymentMethod,
+            failureReason: order.failureReason,
+            createdAt: order.createdAt,
+            updatedAt: order.updatedAt,
+          }
+        : null,
     };
   }
 
@@ -977,6 +1047,22 @@ export class PaymentService {
         status: 'paid',
         paymentId: order.paymentId,
       };
+    }
+    // Always verify authoritative provider state before marking an attempt failed.
+    const reconciled = await this.reconcileOrderPaymentsWithProvider(order, {
+      failClosedOnError: true,
+    });
+    if (reconciled.alreadyPaid) {
+      return {
+        orderId: order.orderId,
+        status: 'paid',
+        paymentId: reconciled.paymentId ?? null,
+      };
+    }
+    if (reconciled.pending) {
+      throw new ConflictException(
+        'Payment is still pending or authorized with Razorpay. Check payment status instead of cancelling.',
+      );
     }
     const sanitizedReason = reason
       ? String(reason).replace(/[\r\n]+/g, ' ').trim().slice(0, 250)

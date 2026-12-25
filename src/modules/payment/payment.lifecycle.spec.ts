@@ -708,4 +708,268 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     await expect(service.renderHostedCheckoutHtml('order_wrong_mode', token)).rejects.toBeInstanceOf(ConflictException);
   });
 
+  it('rejects extra bookingId and amount fields in VerifyPaymentDto under strict ValidationPipe', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true });
+    let errBooking: any;
+    try {
+      await pipe.transform(
+        {
+          razorpay_order_id: 'order_UGKzCwZTiQdLc8',
+          razorpay_payment_id: 'pay_UGKzSgyW2IGPCZ',
+          razorpay_signature: 'a'.repeat(64),
+          bookingId: 'c4c72ea8-026d-40d6-afbc-20af08ad443b',
+        },
+        { type: 'body', metatype: VerifyPaymentDto },
+      );
+    } catch (e) {
+      errBooking = e;
+    }
+    expect(errBooking).toBeInstanceOf(BadRequestException);
+    expect(JSON.stringify(errBooking.getResponse())).toContain('property bookingId should not exist');
+
+    let errAmount: any;
+    try {
+      await pipe.transform(
+        {
+          razorpay_order_id: 'order_topup_1',
+          razorpay_payment_id: 'pay_topup_1',
+          razorpay_signature: 'a'.repeat(64),
+          amount: 500,
+        },
+        { type: 'body', metatype: VerifyPaymentDto },
+      );
+    } catch (e) {
+      errAmount = e;
+    }
+    expect(errAmount).toBeInstanceOf(BadRequestException);
+    expect(JSON.stringify(errAmount.getResponse())).toContain('property amount should not exist');
+  });
+
+  it('prevents minting a second booking order when latest failed order is captured or authorized on Razorpay', async () => {
+    const failedOrder = {
+      orderId: 'order_UGKH8h9IHg2QJN',
+      bookingId: 'bk-dup-1',
+      customerId: 'cust-1',
+      amount: 1329,
+      currency: 'INR',
+      status: 'failed',
+      isTestMode: true,
+    };
+    const tx: any = {
+      customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn() },
+      customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'bk-dup-1',
+          customerId: 'cust-1',
+          status: 'accepted',
+          paymentStatus: 'pending',
+          totalAmount: 1329,
+          activityName: 'Coffee',
+        }),
+      },
+      customerRazorpayOrder: {
+        findFirst: jest.fn().mockResolvedValue(failedOrder),
+        create: jest.fn(),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const service = new PaymentService(prisma);
+
+    // Case 1: Razorpay shows payment captured (e.g., after HTTP 400 on verify) -> settle once & block 2nd order
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: [
+          {
+            id: 'pay_UGKyfeXdrD0ijG',
+            order_id: failedOrder.orderId,
+            amount: 132900,
+            currency: 'INR',
+            status: 'captured',
+            captured: true,
+            method: 'upi',
+          },
+        ],
+      }),
+    } as any);
+    try {
+      await expect(service.createOrder('cust-1', 'bk-dup-1')).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+      expect(tx.customerBooking.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ status: 'confirmed', paymentStatus: 'completed' }),
+        }),
+      );
+
+      // Case 2: Razorpay shows authorized/pending -> block 2nd order without settling
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'pay_auth_1',
+              order_id: failedOrder.orderId,
+              amount: 132900,
+              currency: 'INR',
+              status: 'authorized',
+              captured: false,
+            },
+          ],
+        }),
+      } as any);
+      await expect(service.createOrder('cust-1', 'bk-dup-1')).rejects.toThrow(/still pending confirmation/i);
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('reconciles captured order on getLatestBookingOrder/getOrderStatus and guards markOrderFailed against captured/pending attempts', async () => {
+    const staleOrder = {
+      orderId: 'order_UGKzCwZTiQdLc8',
+      paymentId: null,
+      bookingId: 'bk-rec-1',
+      customerId: 'cust-1',
+      amount: 1329,
+      currency: 'INR',
+      status: 'created',
+      isTestMode: true,
+    };
+    const paidOrder = { ...staleOrder, status: 'paid', paymentId: 'pay_UGKzSgyW2IGPCZ', paymentMethod: 'upi' };
+    const tx: any = {
+      customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn() },
+      customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerBooking: {
+        findFirst: jest
+          .fn()
+          .mockResolvedValueOnce({ id: 'bk-rec-1', status: 'accepted', paymentStatus: 'pending', totalAmount: 1329 })
+          .mockResolvedValueOnce({ status: 'confirmed', paymentStatus: 'completed' })
+          .mockResolvedValueOnce({ id: 'bk-rec-1', status: 'confirmed', paymentStatus: 'completed', paymentMode: 'test', totalAmount: 1329 }),
+      },
+      customerRazorpayOrder: {
+        findFirst: jest
+          .fn()
+          .mockResolvedValueOnce(staleOrder) // getLatestBookingOrder initial
+          .mockResolvedValueOnce(paidOrder)  // getLatestBookingOrder refresh
+          .mockResolvedValueOnce(staleOrder) // getOrderStatus initial
+          .mockResolvedValueOnce(paidOrder)  // getOrderStatus refresh
+          .mockResolvedValueOnce(staleOrder) // markOrderFailed captured check
+          .mockResolvedValueOnce(staleOrder) // markOrderFailed pending check
+          .mockResolvedValueOnce(staleOrder), // markOrderFailed confirmed unpaid
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const service = new PaymentService(prisma);
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+
+    try {
+      // 1. getLatestBookingOrder reconciles captured order once -> returns confirmed/paid
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'pay_UGKzSgyW2IGPCZ',
+              order_id: staleOrder.orderId,
+              amount: 132900,
+              currency: 'INR',
+              status: 'captured',
+              captured: true,
+              method: 'upi',
+            },
+          ],
+        }),
+      } as any);
+      const latest = await service.getLatestBookingOrder('cust-1', 'bk-rec-1');
+      expect(latest.bookingStatus).toBe('confirmed');
+      expect(latest.paymentStatus).toBe('completed');
+      expect(latest.order?.status).toBe('paid');
+      expect(latest.order?.paymentId).toBe('pay_UGKzSgyW2IGPCZ');
+      expect(latest.providerPending).toBe(false);
+
+      // 2. getOrderStatus reconciles captured order -> returns paid
+      prisma.customerBooking.findFirst.mockResolvedValueOnce({ status: 'confirmed', paymentStatus: 'completed' });
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'pay_UGKzSgyW2IGPCZ',
+              order_id: staleOrder.orderId,
+              amount: 132900,
+              currency: 'INR',
+              status: 'captured',
+              captured: true,
+              method: 'upi',
+            },
+          ],
+        }),
+      } as any);
+      const ordStatus = await service.getOrderStatus('cust-1', staleOrder.orderId);
+      expect(ordStatus.status).toBe('paid');
+      expect(ordStatus.paymentId).toBe('pay_UGKzSgyW2IGPCZ');
+
+      // 3. markOrderFailed returns paid when captured on Razorpay
+      prisma.customerBooking.findFirst.mockResolvedValueOnce({ status: 'confirmed', paymentStatus: 'completed' });
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'pay_UGKzSgyW2IGPCZ',
+              order_id: staleOrder.orderId,
+              amount: 132900,
+              currency: 'INR',
+              status: 'captured',
+              captured: true,
+            },
+          ],
+        }),
+      } as any);
+      const markCap = await service.markOrderFailed('cust-1', staleOrder.orderId, 'Cancelled');
+      expect(markCap).toEqual({ orderId: staleOrder.orderId, status: 'paid', paymentId: 'pay_UGKzSgyW2IGPCZ' });
+      expect(prisma.customerRazorpayOrder.updateMany).not.toHaveBeenCalled();
+
+      // 4. markOrderFailed throws ConflictException when authorized/pending
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          items: [
+            {
+              id: 'pay_pending_2',
+              order_id: staleOrder.orderId,
+              amount: 132900,
+              currency: 'INR',
+              status: 'authorized',
+              captured: false,
+            },
+          ],
+        }),
+      } as any);
+      await expect(service.markOrderFailed('cust-1', staleOrder.orderId, 'Cancelled')).rejects.toBeInstanceOf(
+        ConflictException,
+      );
+      expect(prisma.customerRazorpayOrder.updateMany).not.toHaveBeenCalled();
+
+      // 5. markOrderFailed marks failed only when Razorpay confirms no captured/pending payment
+      fetchSpy.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ items: [] }),
+      } as any);
+      const marked = await service.markOrderFailed('cust-1', staleOrder.orderId, 'Cancelled');
+      expect(marked).toMatchObject({ orderId: staleOrder.orderId, status: 'failed' });
+      expect(prisma.customerRazorpayOrder.updateMany).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
 });
