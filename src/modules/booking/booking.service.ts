@@ -1293,16 +1293,41 @@ export class BookingService {
         return nextBooking;
       });
     } else {
-      updated = await this.prisma.customerBooking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'cancelled',
-          cancelReason: dto.reason,
-          cancelledAt: new Date(),
-          refundStatus: 'none',
-          refundAmount: 0,
-        } as any,
-      });
+      const hasUpdateMany = typeof this.prisma.customerBooking.updateMany === 'function';
+      if (hasUpdateMany) {
+        const noRefundClaim = await this.prisma.customerBooking.updateMany({
+          where: {
+            id: bookingId,
+            customerId,
+            status: { in: cancellableStatuses as any },
+            paymentStatus: booking.paymentStatus as any,
+          } as any,
+          data: {
+            status: 'cancelled',
+            cancelReason: dto.reason,
+            cancelledAt: new Date(),
+            refundStatus: 'none',
+            refundAmount: 0,
+          } as any,
+        });
+        if (!noRefundClaim.count) {
+          throw new BadRequestException(
+            'Booking state changed before cancellation completed. Please refresh and try again.',
+          );
+        }
+        updated = await this.prisma.customerBooking.findUnique({ where: { id: bookingId } });
+      } else {
+        updated = await this.prisma.customerBooking.update({
+          where: { id: bookingId },
+          data: {
+            status: 'cancelled',
+            cancelReason: dto.reason,
+            cancelledAt: new Date(),
+            refundStatus: 'none',
+            refundAmount: 0,
+          } as any,
+        });
+      }
     }
 
     // S2S Sync cancellation to Admin & Companion Backends
