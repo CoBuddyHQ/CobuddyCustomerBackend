@@ -500,3 +500,11 @@ npm run lint
 
 * **Releases**: [Customer v1.0.58](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.58) (`f644f1b`, run `51738982281` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`) · [Companion v1.0.120](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.120) (`a3c087a`, run `51738993969` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`).
 * **Customer BE Changes**: Atomic `updateMany` CAS guard on no-refund cancellation (`5d6648a`, run `51738889448` **success**); durable `@Cron('*/5 * * * *') reconcilePendingRefunds()` checking provider refund lists before retry + surfacing `[REFUND REQUIRED]` delayed captures (Batch 14).
+
+
+---
+
+## 25. December 25, 2026 (Batch 15) — Cross-Repo Sync (v1.0.59 / v1.0.121)
+
+* **Paired Releases**: [Customer v1.0.59](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.59) (`f2a940d`, run `51742599237` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`) · [Companion v1.0.121](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.121) (`9f09a63`, run `51742608401` **success**, CI `51742608429` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`).
+* **Backend Sync**: Companion BE `47ad05f` (keyed HMAC-SHA256 bank binding + CAS + payout mismatch guard); Admin `49d767e` (Companion presence persistence migration + ordered idempotent sync, `Verify` `51743100860` **success**).
