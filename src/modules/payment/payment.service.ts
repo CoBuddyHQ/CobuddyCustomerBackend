@@ -71,6 +71,7 @@ async function createProviderOrder(
 @Injectable()
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
+  private readonly createOrderLocks = new Map<string, Promise<any>>();
 
   constructor(
     private prisma: PrismaService,
@@ -391,6 +392,11 @@ export class PaymentService {
       .catch(() => null);
 
     if (!existingTx) {
+      if (!bookingPaymentLinked) {
+        this.logger.warn(
+          `Delayed capture recorded for non-payable/cancelled booking ${order.bookingId} (payment=${paymentId}) — queued for refund reconciliation.`,
+        );
+      }
       await tx.customerTransaction.create({
         data: {
           customerId: order.customerId,
@@ -406,9 +412,11 @@ export class PaymentService {
               ? '[TEST MODE] Gratuity tip (no real charge)'
               : 'Gratuity tip for companion'
             : order.bookingId
-              ? isTestOrder
-                ? '[TEST MODE] Captured session payment (no real charge)'
-                : 'Captured session payment'
+              ? !bookingPaymentLinked
+                ? `${isTestOrder ? '[TEST MODE] ' : ''}[REFUND REQUIRED] Delayed capture after booking cancellation/close`
+                : isTestOrder
+                  ? '[TEST MODE] Captured session payment (no real charge)'
+                  : 'Captured session payment'
               : isTestOrder
                 ? '[TEST MODE] CoBuddy Credits top-up (no real charge)'
                 : 'CoBuddy Credits top-up',
@@ -513,6 +521,21 @@ export class PaymentService {
   }
 
   async createOrder(customerId: string, bookingId: string) {
+    const lockKey = `${customerId}:${bookingId}`;
+    const inflight = this.createOrderLocks.get(lockKey);
+    if (inflight) {
+      return inflight;
+    }
+    const work = this.createOrderInternal(customerId, bookingId).finally(() => {
+      if (this.createOrderLocks.get(lockKey) === work) {
+        this.createOrderLocks.delete(lockKey);
+      }
+    });
+    this.createOrderLocks.set(lockKey, work);
+    return work;
+  }
+
+  private async createOrderInternal(customerId: string, bookingId: string) {
     const booking = await this.prisma.customerBooking.findFirst({
       where: { id: bookingId, customerId },
     });

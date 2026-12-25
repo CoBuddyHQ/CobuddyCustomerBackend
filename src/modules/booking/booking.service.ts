@@ -1032,6 +1032,7 @@ export class BookingService {
         : 'original_payment';
     let targetCreditBucket: 'paid' | 'promo' | 'test' | null = null;
     let refundConsentAt: Date | null = null;
+    let providerPreClaimed = false;
     let providerRefundId: string | null = null;
     let providerRefundFinal = false;
     let providerRefundPendingRetry = false;
@@ -1081,6 +1082,35 @@ export class BookingService {
           Boolean(keyId && keySecret);
 
         if (canIssueProviderRefund) {
+          // Claim cancellation/refund lock atomically BEFORE calling Razorpay to prevent duplicate refunds.
+          if (this.prisma.customerBooking.updateMany) {
+            const preClaim = await this.prisma.customerBooking.updateMany({
+              where: {
+                id: bookingId,
+                customerId,
+                status: { in: cancellableStatuses as any },
+                paymentStatus: 'completed',
+                OR: [
+                  { refundStatus: null },
+                  { refundStatus: { notIn: ['processing', 'completed', 'pending_retry'] } },
+                ],
+              } as any,
+              data: {
+                status: 'cancelled',
+                refundStatus: 'processing',
+                cancelReason: dto.reason,
+                cancelledAt: new Date(),
+                refundAmount: actualRefundAmount,
+                refundMethod: chosenMethod,
+              } as any,
+            });
+            if (!preClaim.count) {
+              throw new BadRequestException(
+                'Booking cancellation or refund is already being processed.',
+              );
+            }
+            providerPreClaimed = true;
+          }
           try {
             const receiptKey = `ref_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 34)}`;
             const rzpRes = await fetch(
@@ -1173,16 +1203,23 @@ export class BookingService {
     if (actualRefundAmount > 0) {
       updated = await this.prisma.$transaction(async (tx) => {
         const claimed = await tx.customerBooking.updateMany({
-          where: {
-            id: bookingId,
-            customerId,
-            status: { in: cancellableStatuses as any },
-            paymentStatus: 'completed',
-            OR: [
-              { refundStatus: null },
-              { refundStatus: { notIn: ['processing', 'completed', 'pending_retry'] } },
-            ],
-          } as any,
+          where: providerPreClaimed
+            ? ({
+                id: bookingId,
+                customerId,
+                status: 'cancelled',
+                refundStatus: 'processing',
+              } as any)
+            : ({
+                id: bookingId,
+                customerId,
+                status: { in: cancellableStatuses as any },
+                paymentStatus: 'completed',
+                OR: [
+                  { refundStatus: null },
+                  { refundStatus: { notIn: ['processing', 'completed', 'pending_retry'] } },
+                ],
+              } as any),
           data: {
             status: 'cancelled',
             paymentStatus: nextPaymentStatus as any,

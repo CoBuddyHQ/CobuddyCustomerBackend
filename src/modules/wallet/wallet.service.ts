@@ -253,6 +253,9 @@ export class WalletService {
   ) {
     const isProd = process.env.NODE_ENV === 'production';
     const result = await this.prisma.$transaction(async (tx) => {
+      if (typeof (tx as any).$executeRaw === 'function') {
+        await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`wallet_pay:${bookingId}`}))`;
+      }
       const booking = await tx.customerBooking.findFirst({
         where: { id: bookingId, customerId },
       });
@@ -288,6 +291,28 @@ export class WalletService {
         );
       }
 
+      // Claim the booking atomically FIRST so two concurrent credit payments can NEVER double-deduct.
+      const claimedBooking = tx.customerBooking.updateMany
+        ? await tx.customerBooking.updateMany({
+            where: {
+              id: bookingId,
+              customerId,
+              status: 'accepted',
+              paymentStatus: { notIn: ['completed', 'paid'] },
+            } as any,
+            data: {
+              status: 'confirmed',
+              paymentStatus: 'completed',
+              paymentMode: bucket === 'test' ? 'test' : 'live',
+              creditPaidAmount: amount,
+              creditPaidBucket: bucket,
+            } as any,
+          })
+        : { count: 1 };
+      if (!claimedBooking.count) {
+        throw new BadRequestException('Booking is already paid or cancelled.');
+      }
+
       const debited = await tx.customerWallet.updateMany({
         where: {
           customerId,
@@ -304,16 +329,18 @@ export class WalletService {
       }
 
       const refId = `CR_PAY_${bookingId.slice(-8)}_${Date.now()}`;
-      await tx.customerBooking.update({
-        where: { id: bookingId },
-        data: {
-          status: 'confirmed',
-          paymentStatus: 'completed',
-          paymentMode: bucket === 'test' ? 'test' : 'live',
-          creditPaidAmount: amount,
-          creditPaidBucket: bucket,
-        } as any,
-      });
+      if (!tx.customerBooking.updateMany) {
+        await tx.customerBooking.update({
+          where: { id: bookingId },
+          data: {
+            status: 'confirmed',
+            paymentStatus: 'completed',
+            paymentMode: bucket === 'test' ? 'test' : 'live',
+            creditPaidAmount: amount,
+            creditPaidBucket: bucket,
+          } as any,
+        });
+      }
 
       const txRecord = await tx.customerTransaction.create({
         data: {

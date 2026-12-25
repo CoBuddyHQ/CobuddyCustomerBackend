@@ -1,7 +1,11 @@
 import * as crypto from 'crypto';
 
 function resolveSigningSecret(): string {
-  return process.env.JWT_SECRET || process.env.INTERNAL_SERVICE_SECRET || 'dev-secret-key-only';
+  const secret = (process.env.JWT_SECRET || process.env.INTERNAL_SERVICE_SECRET || '').trim();
+  if (process.env.NODE_ENV === 'production' && (!secret || secret === 'dev-secret-key-only')) {
+    throw new Error('FATAL: JWT_SECRET must be explicitly configured in production.');
+  }
+  return secret || 'dev-secret-key-only';
 }
 
 export function createScopedAppealToken(userId: string, accountStatus: string): string {
@@ -64,7 +68,11 @@ export function verifySignedBearerSub(authorizationHeader?: string | null): stri
   if (!match) return null;
   const parts = match[1].split('.');
   if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return null;
-  const secret = process.env.JWT_SECRET || 'dev-secret-key-only';
+  const rawSecret = (process.env.JWT_SECRET || '').trim();
+  if (process.env.NODE_ENV === 'production' && (!rawSecret || rawSecret === 'dev-secret-key-only')) {
+    return null;
+  }
+  const secret = rawSecret || 'dev-secret-key-only';
   const expectedSig = crypto
     .createHmac('sha256', secret)
     .update(`${parts[0]}.${parts[1]}`)
