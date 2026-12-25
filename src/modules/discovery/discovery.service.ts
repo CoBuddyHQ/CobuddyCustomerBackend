@@ -120,6 +120,11 @@ export class DiscoveryService {
   }
 
   async getCompanions(filter: CompanionFilterDto, customerId?: string) {
+    const isScheduledMode = filter.bookingMode === 'scheduled';
+    const effectiveRadius =
+      !isScheduledMode
+        ? (filter.maxDistance ?? filter.radiusKm ?? (filter.lat !== undefined && filter.lng !== undefined ? 5 : undefined))
+        : undefined;
     const [data, blocked] = await Promise.all([
       this.fetchCompanionsFromService({
         city: filter.city,
@@ -130,10 +135,11 @@ export class DiscoveryService {
         limit: filter.limit,
         minRating: filter.minRating,
         maxPrice: filter.maxPrice,
-        maxDistance: filter.maxDistance,
-        lat: filter.lat,
-        lng: filter.lng,
-        isOnline: filter.isOnline,
+        maxDistance: effectiveRadius,
+        lat: !isScheduledMode ? filter.lat : undefined,
+        lng: !isScheduledMode ? filter.lng : undefined,
+        isOnline: isScheduledMode ? undefined : filter.isOnline,
+        bookingMode: filter.bookingMode,
       }),
       customerId
         ? this.prisma.customerBlock.findMany({
@@ -144,12 +150,13 @@ export class DiscoveryService {
     ]);
     if (data?.companions && Array.isArray(data.companions)) {
       const blockedIds = customerId ? new Set(blocked.map((b) => b.blockedId)) : new Set<string>();
-      data.companions = data.companions.filter(
-        (c: any) =>
-          !blockedIds.has(c.id) &&
-          c?.isOnline !== false &&
-          c?.isBookable !== false,
-      );
+      data.companions = data.companions.filter((c: any) => {
+        if (blockedIds.has(c.id)) return false;
+        if (isScheduledMode) {
+          return c?.acceptsScheduled !== false;
+        }
+        return c?.isOnline !== false && c?.isBookable !== false;
+      });
       if (typeof data.total === 'number') {
         data.total = data.companions.length;
       }

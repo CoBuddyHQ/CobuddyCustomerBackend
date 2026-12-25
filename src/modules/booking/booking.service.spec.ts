@@ -692,4 +692,48 @@ describe('BookingService quote drift and slot recheck', () => {
       totalAmount: 2394,
     });
   });
+
+  it('rejects customer double-booking another companion within the 30-minute total gap window', async () => {
+    const existingStart = new Date(Date.now() + 48 * 60 * 60_000);
+    existingStart.setUTCHours(9, 0, 0, 0);
+    const overlappingStart = new Date(existingStart.getTime() + 75 * 60_000); // 10:15 UTC (15 min after existing 1h session ends)
+    const ymd = overlappingStart.toISOString().slice(0, 10);
+    const prisma = {
+      customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
+      customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockImplementation(async ({ where }: any) => {
+          if (where?.customerId === 'customer-1') {
+            return [{ id: 'other-bkg', date: existingStart, durationHours: 1 }];
+          }
+          return [];
+        }),
+        create: jest.fn(),
+      },
+    };
+    const companionClient = {
+      getCompanionById: jest.fn().mockResolvedValue({ hourlyRate: 700, isOnline: true, isBookable: true }),
+      getCompanionAvailability: jest.fn().mockResolvedValue({ days: [] }),
+    };
+    const service = new BookingService(prisma as any, companionClient as any);
+
+    await expect(
+      service.createBooking('customer-1', {
+        companionId: 'companion-2',
+        activityId: 'INT-1',
+        activityName: 'Coffee Meetup',
+        venueName: 'Third Wave Coffee',
+        date: `${ymd}T00:00:00.000Z`,
+        time: '10:15 AM',
+        timeZone: 'UTC',
+        scheduledStart: overlappingStart.toISOString(),
+        durationHours: 1,
+        safetyAcknowledged: true,
+      } as any),
+    ).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(prisma.customerBooking.create).not.toHaveBeenCalled();
+  });
 });

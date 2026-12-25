@@ -646,6 +646,38 @@ export class BookingService {
       );
     }
 
+    // Customer-side double-booking guard: prevent the same customer from booking
+    // two different companions within the same session + 30-min total gap window.
+    if (enforceConflictCheck && this.prisma.customerBooking.findMany) {
+      const customerActive = await this.prisma.customerBooking.findMany({
+        where: {
+          customerId,
+          status: { in: ['accepted', 'confirmed', 'in_progress'] },
+          date: {
+            gte: new Date(startDate.getTime() - (10 * 60 * 60 * 1000 + gapMs)),
+            lt: new Date(proposedEnd.getTime() + gapMs),
+          },
+        },
+        select: { id: true, date: true, durationHours: true },
+      });
+      const hasCustomerOverlap = (customerActive || []).some((b: any) => {
+        const bStart = new Date(b.date).getTime();
+        const bEnd = bStart + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
+        return hasSessionGapConflict(
+          startDate.getTime(),
+          proposedEnd.getTime(),
+          bStart,
+          bEnd,
+          gapMinutes,
+        );
+      });
+      if (hasCustomerOverlap) {
+        throw new ConflictException(
+          `You already have another confirmed booking within the required ${gapMinutes}-minute gap window.`,
+        );
+      }
+    }
+
     // Fail-closed live availability check for Book Now (and vacation/override check for Scheduled).
     if (this.companionClient?.getCompanionAvailability) {
       let availFailed = false;

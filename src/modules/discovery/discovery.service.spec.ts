@@ -149,4 +149,63 @@ describe('DiscoveryService companion detail & availability', () => {
     expect(avail.days[0].slots[0]).toMatchObject({ time: '10:00 AM', available: false, reason: 'Already booked' });
     expect(avail.days[0].slots[1]).toMatchObject({ time: '11:00 AM', available: true });
   });
+
+  it('keeps offline companions in scheduled mode and omits live GPS filters', async () => {
+    const companionClient = {
+      getCompanions: jest.fn().mockResolvedValue({
+        companions: [
+          { id: 'c-offline', isOnline: false, isBookable: false, acceptsScheduled: true },
+          { id: 'c-vac', isOnline: false, isBookable: false, acceptsScheduled: false },
+        ],
+        total: 2,
+      }),
+    };
+    const service = new DiscoveryService({} as never, companionClient as never);
+    const res = await service.getCompanions({
+      bookingMode: 'scheduled',
+      lat: 23.25,
+      lng: 77.41,
+      maxDistance: 5,
+      isOnline: true,
+    });
+
+    expect(companionClient.getCompanions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingMode: 'scheduled',
+        lat: undefined,
+        lng: undefined,
+        maxDistance: undefined,
+        isOnline: undefined,
+      }),
+    );
+    expect(res.companions.map((c: any) => c.id)).toEqual(['c-offline']);
+  });
+
+  it('defaults book_now radius to 5 km when coordinates are provided', async () => {
+    const companionClient = {
+      getCompanions: jest.fn().mockResolvedValue({
+        companions: [
+          { id: 'c-on', isOnline: true, isBookable: true },
+          { id: 'c-off', isOnline: false, isBookable: false },
+        ],
+        total: 2,
+      }),
+    };
+    const service = new DiscoveryService({} as never, companionClient as never);
+    const res = await service.getCompanions({
+      bookingMode: 'book_now',
+      lat: 23.25,
+      lng: 77.41,
+    });
+
+    expect(companionClient.getCompanions).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingMode: 'book_now',
+        maxDistance: 5,
+        lat: 23.25,
+        lng: 77.41,
+      }),
+    );
+    expect(res.companions.map((c: any) => c.id)).toEqual(['c-on']);
+  });
 });

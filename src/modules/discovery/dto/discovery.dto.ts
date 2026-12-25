@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsBoolean, IsNumber, Min, Max } from 'class-validator';
+import { IsString, IsOptional, IsBoolean, IsNumber, IsIn, Min, Max } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 
@@ -47,6 +47,19 @@ export class CompanionFilterDto {
   @IsNumber()
   @IsOptional()
   lng?: number;
+
+  @ApiPropertyOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(1)
+  @Max(50)
+  @IsOptional()
+  radiusKm?: number;
+
+  @ApiPropertyOptional({ enum: ['book_now', 'scheduled'] })
+  @IsOptional()
+  @IsIn(['book_now', 'scheduled'])
+  bookingMode?: 'book_now' | 'scheduled';
 
   @ApiPropertyOptional()
   @IsBoolean()
