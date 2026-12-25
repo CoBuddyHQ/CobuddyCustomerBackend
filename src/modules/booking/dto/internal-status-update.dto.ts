@@ -82,6 +82,10 @@ export class InternalStatusUpdateDto {
   sourceEvent?: string;
 
   @IsOptional()
+  @IsString()
+  endCategory?: string;
+
+  @IsOptional()
   @IsNumber()
   extraMinutes?: number;
 }

@@ -581,4 +581,98 @@ describe('BookingService refund quote & cancellation refund methods', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('refunds 100% of primary + paid extension orders on companion voluntary cancel/early-end and holds disputed review', async () => {
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      // Order 1 lookup -> empty, POST -> pending
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'rfnd_base_1', status: 'processed', amount: 132900, payment_id: 'pay_base_1', currency: 'INR' }),
+      } as Response)
+      // Extension order lookup -> empty, POST -> processed
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: 'rfnd_ext_1', status: 'processed', amount: 66500, payment_id: 'pay_ext_1', currency: 'INR' }),
+      } as Response);
+
+    const booking = {
+      id: 'bk_comp_vol',
+      customerId: 'cust_1',
+      companionId: 'comp_1',
+      companionName: 'QA Buddy',
+      status: 'confirmed',
+      paymentStatus: 'completed',
+      paymentMode: 'test',
+      date: future30m,
+      totalAmount: 1329,
+      sessions: [],
+    };
+    const tx: any = {
+      customerBooking: {
+        update: jest.fn().mockResolvedValue({ ...booking, status: 'cancelled' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      customerSession: { updateMany: jest.fn() },
+      customerSessionExtension: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      customerWallet: { updateMany: jest.fn(), upsert: jest.fn() },
+      customerTransaction: { create: jest.fn() },
+      customerNotification: { create: jest.fn() },
+    };
+    const prisma: any = {
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue(booking),
+        findUnique: jest
+          .fn()
+          .mockResolvedValueOnce(booking)
+          .mockResolvedValueOnce({ ...booking, status: 'cancelled', paymentStatus: 'refunded', refundAmount: 1994 }),
+      },
+      customerRazorpayOrder: {
+        findMany: jest.fn().mockResolvedValue([
+          { orderId: 'o_base', paymentId: 'pay_base_1', amount: 1329, isTestMode: true, createdAt: new Date(1000) },
+          { orderId: 'o_ext', paymentId: 'pay_ext_1', amount: 665, isTestMode: true, createdAt: new Date(2000) },
+        ]),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const service = new BookingService(prisma);
+
+    try {
+      await service.handleInternalStatusUpdate('bk_comp_vol', {
+        status: 'cancelled',
+        reason: 'Voluntary early end',
+        endCategory: 'voluntary',
+        sourceEvent: 'COMPANION_ENDED_EARLY_VOLUNTARY',
+      } as any);
+      expect(fetchSpy).toHaveBeenCalledTimes(4);
+      expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
+      expect(tx.customerTransaction.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          amount: 1994,
+          referenceId: 'rfnd_base_1',
+          status: 'completed',
+          paymentSource: 'Razorpay (Test Mode)',
+        }),
+      });
+
+      // Disputed / safety review must NOT issue premature refund
+      fetchSpy.mockReset();
+      tx.customerTransaction.create.mockClear();
+      prisma.customerBooking.findUnique
+        .mockResolvedValueOnce(booking)
+        .mockResolvedValueOnce({ ...booking, status: 'disputed' });
+      await service.handleInternalStatusUpdate('bk_comp_vol', {
+        status: 'disputed',
+        reason: 'Feeling unsafe',
+        endCategory: 'safety_emergency',
+        sourceEvent: 'COMPANION_ENDED_EARLY_REVIEW',
+      } as any);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(tx.customerTransaction.create).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

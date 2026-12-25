@@ -33,6 +33,7 @@ import {
   computeTierPercent,
   getRefundPolicyTiers,
   lookupAndSafelyIssueRazorpayRefund,
+  makeRefundReceiptKey,
   paiseToRupees,
   REFUND_QUOTE_TTL_MS,
   resolveRefundPolicyVersion,
@@ -2283,8 +2284,52 @@ export class BookingService {
         }
       }
       this.logger.log(`[S2S] Booking ${bookingId} transitioned to completed`);
+    } else if (status === 'disputed') {
+      // Safety/emergency/customer-request/mutual early end: immediate safe exit, hold for settlement review.
+      await this.prisma.$transaction(async (tx) => {
+        await tx.customerBooking.updateMany?.({
+          where: { id: bookingId, status: { notIn: ['cancelled', 'completed', 'disputed'] } } as any,
+          data: {
+            status: 'disputed',
+            cancelReason: dto.reason || 'Early end — settlement review pending',
+          } as any,
+        });
+        await tx.customerSession.updateMany({
+          where: { bookingId },
+          data: { status: 'disputed' },
+        });
+        await (tx as any).customerSessionExtension?.updateMany?.({
+          where: {
+            bookingId,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
+          },
+          data: { status: 'EXPIRED', declineReason: 'session_under_review' },
+        }).catch?.(() => {});
+        await tx.customerNotification.create({
+          data: {
+            customerId: booking.customerId,
+            title: 'Session Ended Early — Review Pending',
+            description: `Your session with ${booking.companionName || 'your companion'} ended early and has been placed under settlement review. Our support team will update you with the final outcome.`,
+            category: 'booking',
+            icon: 'shield-alert',
+            iconColor: '#F59E0B',
+            route: 'BookingDetailScreen',
+            stack: 'BookingsTab',
+            routeParams: { bookingId: booking.id, status: 'disputed' },
+          },
+        });
+      });
+      if (this.chatService) {
+        try {
+          await this.chatService.updateBookingConversationStatus(bookingId, 'read_only');
+        } catch (err: any) {
+          this.logger.warn(`Failed to set read_only conversation status for disputed booking ${bookingId}: ${err.message}`);
+        }
+      }
+      this.logger.log(`[S2S] Booking ${bookingId} transitioned to disputed (settlement review)`);
     } else if (status === 'cancelled') {
-      // Companion / platform cancellation: ALWAYS 100% refund of captured payment amount in paise.
+      // Companion / platform cancellation or voluntary early end:
+      // Refund 100% of ALL verified captured payments (including eligible paid extensions!).
       const paidOrders = await this.loadPaidOrdersForBooking(booking.customerId, bookingId);
       const qComp = this.computeRefundQuoteData(booking, paidOrders, 'companion');
       const refundTotal = qComp.isPaid ? qComp.refundableAmount : 0;
@@ -2309,26 +2354,46 @@ export class BookingService {
           compRefundMethod = 'original_payment';
           const keyId = process.env.RAZORPAY_KEY_ID;
           const keySecret = process.env.RAZORPAY_KEY_SECRET;
-          if (qComp.primaryOrder?.paymentId && keyId && keySecret) {
-            const safeCompRefund = await lookupAndSafelyIssueRazorpayRefund({
-              bookingId,
-              customerId: booking.customerId,
-              paymentId: qComp.primaryOrder.paymentId,
-              amountPaise: Math.min(qComp.refundableAmountPaise, qComp.primaryCapturedPaise),
-              bookingIsTestMode: Boolean(qComp.primaryOrder.isTestMode ?? booking.paymentMode === 'test'),
-              policyVersion: qComp.policyVersion,
-              reason: dto.reason || 'Companion cancelled booking',
-              keyId,
-              keySecret,
-            });
-            if (safeCompRefund.state === 'processed' || safeCompRefund.state === 'processing') {
-              compRefundId = safeCompRefund.refundId;
-              compRefundStatus = safeCompRefund.state === 'processed' ? 'completed' : 'processing';
-              compSourceLabel = safeCompRefund.isTestMode ? 'Razorpay (Test Mode)' : 'Razorpay';
-            } else {
-              compRefundStatus = 'pending_retry';
-              compSourceLabel = 'Razorpay (Pending Retry)';
+          if (paidOrders.length > 0 && paidOrders.some((o) => o.paymentId) && keyId && keySecret) {
+            let anyPendingRetry = false;
+            let anyProcessing = false;
+            let firstRefundId: string | null = null;
+            for (let i = 0; i < paidOrders.length; i += 1) {
+              const ord = paidOrders[i];
+              if (!ord.paymentId) {
+                anyPendingRetry = true;
+                continue;
+              }
+              const orderPaise = toPaise(ord.amount);
+              if (orderPaise <= 0) continue;
+              const safeOrdRefund = await lookupAndSafelyIssueRazorpayRefund({
+                bookingId,
+                customerId: booking.customerId,
+                paymentId: ord.paymentId,
+                amountPaise: orderPaise,
+                bookingIsTestMode: Boolean(ord.isTestMode ?? booking.paymentMode === 'test'),
+                policyVersion: qComp.policyVersion,
+                reason: dto.reason || 'Companion cancelled booking',
+                keyId,
+                keySecret,
+                receiptKey: i === 0 ? makeRefundReceiptKey(bookingId) : makeRefundReceiptKey(bookingId, `ext${i}`),
+              });
+              if (safeOrdRefund.state === 'processed' || safeOrdRefund.state === 'processing') {
+                if (!firstRefundId) firstRefundId = safeOrdRefund.refundId;
+                if (safeOrdRefund.state === 'processing') anyProcessing = true;
+              } else {
+                anyPendingRetry = true;
+              }
             }
+            compRefundId = firstRefundId;
+            compRefundStatus = anyPendingRetry
+              ? 'pending_retry'
+              : anyProcessing
+                ? 'processing'
+                : firstRefundId
+                  ? 'completed'
+                  : 'pending_retry';
+            compSourceLabel = isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay';
           } else {
             compRefundStatus = 'pending_retry';
             compSourceLabel = 'Razorpay (Pending Configuration)';
