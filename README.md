@@ -515,3 +515,11 @@ npm run lint
 
 * **Deployed**: `06b4e57` (run `51755403750` **success**, live `/health` `200`, `GET /api/v1/profile/change-requests` & `POST /api/v1/internal/profile-change-requests/test/decision` verified `401`). Added `CustomerProfileChangeRequest` (`profile_change_requests`), `POST/GET /profile/change-requests`, `POST /internal/profile-change-requests/:id/decision`, and `@Query('stageOnly')` on `POST /profile/photo`.
 * **Paired Releases**: [Customer v1.0.64](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.64) (`51755430993`, ARM64 `56.43 MB` / x86_64 `61.85 MB` / Universal `162.33 MB`) · [Companion v1.0.124](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.124) (`51755439835`, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`).
+
+---
+
+## 27. December 25, 2026 (Batch 17) — Fail-Closed Refunds & v1.0.65 / v1.0.125
+
+* **Updated (`25ccdde`, deploy `51763223294`)**: Removed silent `original_payment` → simulated `CoBuddy Credits` fallback in `BookingService.cancelBooking()` so unconfigured/failed provider refunds always stay honestly `pending_retry`. Local `azure-config` template flipped to `ALLOW_SIMULATED_PAYMENTS=false`.
+* **Tests**: `44/44` suites (`284/284` tests) **PASS**, `nest build=0`.
+* **Paired Releases**: [Customer v1.0.65](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.65) (`51760605682`, ARM64 `56.59 MB` / x86_64 `62.01 MB` / Universal `162.49 MB`) · [Companion v1.0.125](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.125) (`51760615699`, ARM64 `58.03 MB` / x86_64 `63.29 MB` / Universal `165.66 MB`).
