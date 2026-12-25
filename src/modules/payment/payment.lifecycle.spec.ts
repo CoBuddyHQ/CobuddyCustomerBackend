@@ -51,35 +51,43 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
       },
     };
 
+    const fetchSpy = jest.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      json: async () => ({ items: [] }),
+    } as Response);
     const service = new PaymentService(prisma);
-    const reused = await service.createOrder('cust-1', 'bk-1');
-    expect(reused.orderId).toBe('order_existing_1');
-    expect(reused.reused).toBe(true);
-    expect(reused.checkoutPath).toContain('/payments/checkout/order_existing_1?token=');
-    expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+    try {
+      const reused = await service.createOrder('cust-1', 'bk-1');
+      expect(reused.orderId).toBe('order_existing_1');
+      expect(reused.reused).toBe(true);
+      expect(reused.checkoutPath).toContain('/payments/checkout/order_existing_1?token=');
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
 
-    // Now price changed to 1200 -> existing order at 1000 must be superseded and new order created
-    prisma.customerBooking.findFirst.mockResolvedValue({
-      id: 'bk-1',
-      customerId: 'cust-1',
-      status: 'accepted',
-      paymentStatus: 'pending',
-      totalAmount: 1200,
-      activityName: 'Coffee',
-    });
-    const rzpOrdersCreate = jest.fn().mockResolvedValue({ id: 'order_fresh_1200' });
-    jest.spyOn(service as any, 'getRazorpayClient').mockReturnValue({ orders: { create: rzpOrdersCreate } });
+      // Now price changed to 1200 -> existing order at 1000 must be superseded and new order created
+      prisma.customerBooking.findFirst.mockResolvedValue({
+        id: 'bk-1',
+        customerId: 'cust-1',
+        status: 'accepted',
+        paymentStatus: 'pending',
+        totalAmount: 1200,
+        activityName: 'Coffee',
+      });
+      const rzpOrdersCreate = jest.fn().mockResolvedValue({ id: 'order_fresh_1200' });
+      jest.spyOn(service as any, 'getRazorpayClient').mockReturnValue({ orders: { create: rzpOrdersCreate } });
 
-    const created = await service.createOrder('cust-1', 'bk-1');
-    expect(prisma.customerRazorpayOrder.updateMany).toHaveBeenCalledWith({
-      where: { customerId: 'cust-1', bookingId: 'bk-1', status: 'created' },
-      data: { status: 'failed', failureReason: 'Booking price updated' },
-    });
-    expect(created.orderId).toBe('order_fresh_1200');
-    expect(created.reused).toBe(false);
-    expect(created.amount).toBe(120000);
-    expect(created.isTestMode).toBe(true);
-    expect(created.testModeLabel).toBe('TEST MODE – NO REAL CHARGE');
+      const created = await service.createOrder('cust-1', 'bk-1');
+      expect(prisma.customerRazorpayOrder.updateMany).toHaveBeenCalledWith({
+        where: { customerId: 'cust-1', bookingId: 'bk-1', status: 'created' },
+        data: { status: 'failed', failureReason: 'Booking price updated' },
+      });
+      expect(created.orderId).toBe('order_fresh_1200');
+      expect(created.reused).toBe(false);
+      expect(created.amount).toBe(120000);
+      expect(created.isTestMode).toBe(true);
+      expect(created.testModeLabel).toBe('TEST MODE – NO REAL CHARGE');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 
   it('rejects forged checkout tokens and verifies valid hosted checkout token end-to-end', async () => {
@@ -970,6 +978,110 @@ describe('Payment & Refund Lifecycle (idempotency, checkout recovery, stale pric
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('scans ALL earlier orders on createOrder (including changed price) and fails closed on provider HTTP timeout', async () => {
+    const newerFailed = {
+      orderId: 'order_newer_failed',
+      bookingId: 'bk-multi-1',
+      customerId: 'cust-1',
+      amount: 1596,
+      currency: 'INR',
+      status: 'failed',
+      isTestMode: true,
+    };
+    const olderUnresolved = {
+      orderId: 'order_older_cap',
+      bookingId: 'bk-multi-1',
+      customerId: 'cust-1',
+      amount: 1329, // Changed price!
+      currency: 'INR',
+      status: 'created',
+      isTestMode: true,
+    };
+    const tx: any = {
+      customerRazorpayOrder: { updateMany: jest.fn().mockResolvedValue({ count: 1 }), findUnique: jest.fn() },
+      customerBooking: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      customerTransaction: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn() },
+    };
+    const prisma: any = {
+      customerBooking: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'bk-multi-1',
+          customerId: 'cust-1',
+          status: 'accepted',
+          paymentStatus: 'pending',
+          totalAmount: 1596,
+          activityName: 'Coffee',
+        }),
+      },
+      customerRazorpayOrder: {
+        findMany: jest.fn().mockResolvedValue([newerFailed, olderUnresolved]),
+        create: jest.fn(),
+        updateMany: jest.fn(),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(tx)),
+    };
+    const service = new PaymentService(prisma);
+    const fetchSpy = jest.spyOn(globalThis, 'fetch');
+
+    try {
+      // 1. Newer failed order has no payments, but OLDER order is captured -> blocks 3rd order & settles
+      fetchSpy
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) } as any)
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            items: [
+              {
+                id: 'pay_older_cap_1',
+                order_id: olderUnresolved.orderId,
+                amount: 132900,
+                currency: 'INR',
+                status: 'captured',
+                captured: true,
+                method: 'upi',
+              },
+            ],
+          }),
+        } as any);
+      await expect(service.createOrder('cust-1', 'bk-multi-1')).rejects.toBeInstanceOf(ConflictException);
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+
+      // 2. Provider HTTP timeout on ANY earlier order -> fail closed (ServiceUnavailableException), no replacement order
+      fetchSpy
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ items: [] }) } as any)
+        .mockRejectedValueOnce(new Error('timeout'));
+      await expect(service.createOrder('cust-1', 'bk-multi-1')).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(prisma.customerRazorpayOrder.create).not.toHaveBeenCalled();
+      expect(prisma.customerRazorpayOrder.updateMany).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('uses synthetic sandbox prefill on hosted Test Mode HTML without querying customer PII', async () => {
+    const order = {
+      orderId: 'order_prefill_test',
+      bookingId: 'bk-1',
+      customerId: 'cust-1',
+      amount: 1596,
+      currency: 'INR',
+      status: 'created',
+      isTestMode: true,
+    };
+    const prisma: any = {
+      customerRazorpayOrder: { findFirst: jest.fn().mockResolvedValue(order) },
+      customer: { findUnique: jest.fn().mockResolvedValue({ name: 'Private', phone: '+918435892398', email: 'priv@example.com' }) },
+    };
+    const service = new PaymentService(prisma);
+    const token = service.createCheckoutSessionToken(order.orderId, order.customerId);
+    const html = await service.renderHostedCheckoutHtml(order.orderId, token);
+    expect(prisma.customer.findUnique).not.toHaveBeenCalled();
+    expect(html).toContain('+919000090000');
+    expect(html).toContain('sandbox-qa@example.com');
+    expect(html).not.toContain('8435892398');
+    expect(html).not.toContain('priv@example.com');
   });
 
 });

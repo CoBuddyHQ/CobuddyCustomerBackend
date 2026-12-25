@@ -43,6 +43,25 @@ type CapturedPayment = {
 
 type ProviderOrder = { id: string };
 
+const PROVIDER_CREATE_TIMEOUT_MS = 12000;
+const SANDBOX_TEST_PREFILL = Object.freeze({
+  name: 'KoBuddy Sandbox',
+  contact: '+919000090000',
+  email: 'sandbox-qa@example.com',
+});
+
+function normalizeE164Phone(phone?: string | null): string | undefined {
+  if (!phone) return undefined;
+  const trimmed = String(phone).trim();
+  const digits = trimmed.replace(/\D+/g, '');
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
+  if (trimmed.startsWith('+') && digits.length >= 8 && digits.length <= 15) {
+    return `+${digits}`;
+  }
+  return digits.length >= 8 && digits.length <= 15 ? `+${digits}` : undefined;
+}
+
 async function createProviderOrder(
   create: (params: {
     amount: number;
@@ -56,8 +75,25 @@ async function createProviderOrder(
     receipt: string;
     notes: Record<string, string>;
   },
+  timeoutMs = PROVIDER_CREATE_TIMEOUT_MS,
 ): Promise<ProviderOrder> {
-  const response = await create(params);
+  let timer: NodeJS.Timeout | undefined;
+  const response = await Promise.race([
+    create(params),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new ServiceUnavailableException(
+              'Payment provider timed out while creating order. Check payment status before retrying.',
+            ),
+          ),
+        timeoutMs,
+      );
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
   if (
     !response ||
     typeof response !== 'object' ||
@@ -665,67 +701,98 @@ export class PaymentService {
     const amountInPaise = Math.round(amount * 100);
     const { keyId, isTestMode, mode } = this.getGatewayMode();
 
-    // Check latest order for this booking FIRST: never issue a second payable order
-    // while a prior order is already paid, captured on Razorpay, or authorized/pending.
-    if (this.prisma.customerRazorpayOrder?.findFirst) {
-      const latestOrder = await this.prisma.customerRazorpayOrder.findFirst({
-        where: { customerId, bookingId },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (latestOrder) {
-        if (latestOrder.status === 'paid') {
-          throw new ConflictException(
-            'Payment for this booking was already captured. Refresh status instead of paying again.',
-          );
-        }
-        const reconciled = await this.reconcileOrderPaymentsWithProvider(
-          latestOrder,
-          { failClosedOnError: latestOrder.status === 'failed' },
+    // Check ALL earlier orders for this booking (not only the latest): never issue a second
+    // payable order while ANY prior order is paid, captured, authorized/pending, or if
+    // Razorpay cannot be reached to verify an unresolved order (fail-closed, incl. changed price).
+    const existingOrders: CustomerRazorpayOrder[] = this.prisma.customerRazorpayOrder?.findMany
+      ? await this.prisma.customerRazorpayOrder.findMany({
+          where: { customerId, bookingId },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+        })
+      : this.prisma.customerRazorpayOrder?.findFirst
+        ? [
+            await this.prisma.customerRazorpayOrder.findFirst({
+              where: { customerId, bookingId },
+              orderBy: { createdAt: 'desc' },
+            }),
+          ].filter(Boolean) as CustomerRazorpayOrder[]
+        : [];
+
+    if (existingOrders.length > 0) {
+      if (existingOrders.some((o) => o.status === 'paid')) {
+        throw new ConflictException(
+          'Payment for this booking was already captured. Refresh status instead of paying again.',
         );
+      }
+
+      const latestOrder = existingOrders[0];
+      let latestPending = false;
+      for (const ord of existingOrders) {
+        const reconciled = await this.reconcileOrderPaymentsWithProvider(ord, {
+          failClosedOnError: true,
+        });
         if (reconciled.alreadyPaid) {
           throw new ConflictException(
             'Payment for this booking was already captured on Razorpay. Refreshing status.',
           );
         }
-        if (reconciled.pending && latestOrder.status !== 'created') {
+        if (reconciled.pending) {
+          if (ord.orderId === latestOrder.orderId) {
+            latestPending = true;
+          }
+          if (
+            ord.status !== 'created' ||
+            ord.orderId !== latestOrder.orderId ||
+            Math.round(ord.amount * 100) !== amountInPaise
+          ) {
+            throw new ConflictException(
+              'A payment for this booking is still pending confirmation with Razorpay. Check status before retrying.',
+            );
+          }
+        }
+      }
+
+      if (latestOrder.status === 'created') {
+        if (
+          typeof (latestOrder as any).isTestMode === 'boolean' &&
+          (latestOrder as any).isTestMode !== isTestMode
+        ) {
           throw new ConflictException(
-            'A payment for this booking is still pending confirmation with Razorpay. Check status before retrying.',
+            'Previous payment belongs to a different gateway mode. Refresh status before retrying.',
           );
         }
-        if (latestOrder.status === 'created') {
-          if (Math.round(latestOrder.amount * 100) === amountInPaise) {
-            const checkoutToken = this.createCheckoutSessionToken(
-              latestOrder.orderId,
-              customerId,
-            );
-            return {
-              keyId,
-              orderId: latestOrder.orderId,
-              amount: amountInPaise,
-              currency: latestOrder.currency || 'INR',
-              receipt: latestOrder.receipt,
-              description:
-                latestOrder.description || `Booking: ${booking.activityName}`,
-              reused: true,
-              isTestMode: Boolean((latestOrder as any).isTestMode ?? isTestMode),
-              mode: Boolean((latestOrder as any).isTestMode ?? isTestMode) ? 'test' : 'live',
-              testModeLabel: Boolean((latestOrder as any).isTestMode ?? isTestMode)
-                ? TEST_MODE_BANNER
-                : null,
-              checkoutPath: `/payments/checkout/${encodeURIComponent(latestOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
-            };
-          }
-          if (reconciled.pending) {
-            throw new ConflictException(
-              'A payment attempt is pending with Razorpay for the previous amount. Check status before retrying.',
-            );
-          }
-          // Booking price changed and no captured/pending payment exists — mark stale order failed.
-          await this.prisma.customerRazorpayOrder.updateMany?.({
-            where: { customerId, bookingId, status: 'created' },
-            data: { status: 'failed', failureReason: 'Booking price updated' },
-          });
+        if (Math.round(latestOrder.amount * 100) === amountInPaise) {
+          const checkoutToken = this.createCheckoutSessionToken(
+            latestOrder.orderId,
+            customerId,
+          );
+          const reusedIsTest = Boolean((latestOrder as any).isTestMode ?? isTestMode);
+          return {
+            keyId,
+            orderId: latestOrder.orderId,
+            amount: amountInPaise,
+            currency: latestOrder.currency || 'INR',
+            receipt: latestOrder.receipt,
+            description:
+              latestOrder.description || `Booking: ${booking.activityName}`,
+            reused: true,
+            isTestMode: reusedIsTest,
+            mode: reusedIsTest ? 'test' : 'live',
+            testModeLabel: reusedIsTest ? TEST_MODE_BANNER : null,
+            checkoutPath: `/payments/checkout/${encodeURIComponent(latestOrder.orderId)}?token=${encodeURIComponent(checkoutToken)}`,
+          };
         }
+        if (latestPending) {
+          throw new ConflictException(
+            'A payment attempt is pending with Razorpay for the previous amount. Check status before retrying.',
+          );
+        }
+        // Booking price changed and ALL earlier orders were confirmed unpaid — mark stale created orders failed.
+        await this.prisma.customerRazorpayOrder.updateMany?.({
+          where: { customerId, bookingId, status: 'created' },
+          data: { status: 'failed', failureReason: 'Booking price updated' },
+        });
       }
     }
 
@@ -975,19 +1042,42 @@ export class PaymentService {
       },
     });
     if (!booking) throw new NotFoundException('Booking not found');
-    let order = this.prisma.customerRazorpayOrder?.findFirst
-      ? await this.prisma.customerRazorpayOrder.findFirst({
+    const recentOrders: CustomerRazorpayOrder[] = this.prisma.customerRazorpayOrder?.findMany
+      ? await this.prisma.customerRazorpayOrder.findMany({
           where: { bookingId: booking.id, customerId },
           orderBy: { createdAt: 'desc' },
+          take: 10,
         })
-      : null;
+      : this.prisma.customerRazorpayOrder?.findFirst
+        ? [
+            await this.prisma.customerRazorpayOrder.findFirst({
+              where: { bookingId: booking.id, customerId },
+              orderBy: { createdAt: 'desc' },
+            }),
+          ].filter(Boolean) as CustomerRazorpayOrder[]
+        : [];
+
+    let order: CustomerRazorpayOrder | null =
+      recentOrders.find((o) => o.status === 'paid') || recentOrders[0] || null;
     let providerPending = false;
-    if (order && order.status !== 'paid') {
-      const reconciled = await this.reconcileOrderPaymentsWithProvider(order, {
-        failClosedOnError: false,
-      });
-      providerPending = Boolean(reconciled.pending);
-      if (reconciled.alreadyPaid) {
+    let reconciledPaidOrderId: string | null = null;
+    if (recentOrders.length > 0 && order?.status !== 'paid') {
+      for (const candidate of recentOrders) {
+        if (candidate.status === 'paid') {
+          reconciledPaidOrderId = candidate.orderId;
+          break;
+        }
+        const reconciled = await this.reconcileOrderPaymentsWithProvider(
+          candidate,
+          { failClosedOnError: false },
+        );
+        if (reconciled.pending) providerPending = true;
+        if (reconciled.alreadyPaid) {
+          reconciledPaidOrderId = candidate.orderId;
+          break;
+        }
+      }
+      if (reconciledPaidOrderId) {
         const [refreshedBooking, refreshedOrder] = await Promise.all([
           this.prisma.customerBooking.findFirst({
             where: { id: bookingId, customerId },
@@ -1000,11 +1090,12 @@ export class PaymentService {
             },
           }),
           this.prisma.customerRazorpayOrder.findFirst({
-            where: { orderId: order.orderId, customerId },
+            where: { orderId: reconciledPaidOrderId, customerId },
           }),
         ]);
         if (refreshedBooking) booking = refreshedBooking;
         if (refreshedOrder) order = refreshedOrder;
+        providerPending = false;
       }
     }
     return {
@@ -1127,15 +1218,20 @@ export class PaymentService {
       return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>KoBuddy Payment Verified</title><style>*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0;width:100%;overflow-x:hidden}</style></head><body style="background:#0B0E17;color:#F8FAFC;font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px;text-align:center"><div style="width:100%;max-width:400px;background:#131929;border:1px solid #10B981;border-radius:18px;padding:24px;overflow-wrap:break-word">${orderIsTest ? `<div style="background:#F59E0B;color:#0B0E17;font-weight:800;font-size:11px;padding:6px 12px;border-radius:999px;display:inline-block;margin-bottom:12px">${TEST_MODE_BANNER}</div>` : ''}<h2 style="color:#10B981;margin:8px 0">Payment Verified</h2><p style="color:#CBD5E1;font-size:14px;overflow-wrap:anywhere">Order ${this.escapeHtml(order.orderId)} is already paid.</p><a href="${this.escapeHtml(backHref + '&status=paid')}" style="display:inline-block;margin-top:16px;background:#D4AF37;color:#0B0E17;text-decoration:none;font-weight:700;padding:12px 22px;border-radius:999px">Return to KoBuddy</a></div></body></html>`;
     }
 
-    let prefill: { name?: string; contact?: string } = {};
+    let prefill: { name?: string; contact?: string; email?: string } = {};
     try {
-      // Do not pass actual identity/contact details to the provider sandbox.
-      const cust = orderIsTest ? null : await this.prisma.customer?.findUnique?.({
-        where: { id: customerId },
-        select: { name: true, phone: true },
-      });
-      if (cust?.name) prefill.name = cust.name;
-      if (cust?.phone) prefill.contact = cust.phone;
+      if (orderIsTest) {
+        // Synthetic sandbox contact only — zero real customer PII, no repeated input prompt.
+        prefill = { ...SANDBOX_TEST_PREFILL };
+      } else {
+        const cust = await this.prisma.customer?.findUnique?.({
+          where: { id: customerId },
+          select: { name: true, phone: true },
+        });
+        if (cust?.name) prefill.name = cust.name;
+        const e164 = normalizeE164Phone(cust?.phone);
+        if (e164) prefill.contact = e164;
+      }
     } catch {
       // Optional prefill must not block checkout
     }
@@ -1505,71 +1601,91 @@ function openCheckout() {
     const amountInPaise = Math.round(extAmount * 100);
     const extPrefix = `EXT:${extId} `;
 
-    // Prevent duplicate payable orders for the same extension on double-tap/retry.
-    if (this.prisma.customerRazorpayOrder?.findFirst) {
-      const existingExtOrder = await this.prisma.customerRazorpayOrder.findFirst({
-        where: {
-          customerId,
-          bookingId,
-          description: { startsWith: extPrefix },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (existingExtOrder) {
-        if (typeof existingExtOrder.isTestMode === 'boolean' && existingExtOrder.isTestMode !== isTestMode) {
-          throw new ConflictException('Previous payment belongs to a different gateway mode. Contact support before retrying.');
-        }
-        if (existingExtOrder.status === 'paid') {
-          throw new ConflictException(
-            'This session extension has already been paid. Refresh status before retrying.',
-          );
-        }
-        // Verify provider status before reusing or replacing a prior attempt.
-        const reconciled = await this.reconcileOrderPaymentsWithProvider(
-          existingExtOrder,
-          { failClosedOnError: true },
+    // Check ALL earlier orders for this extension: fail closed on any unresolved/timeout state.
+    const existingExtOrders: CustomerRazorpayOrder[] = this.prisma.customerRazorpayOrder?.findMany
+      ? await this.prisma.customerRazorpayOrder.findMany({
+          where: {
+            customerId,
+            bookingId,
+            description: { startsWith: extPrefix },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+        })
+      : this.prisma.customerRazorpayOrder?.findFirst
+        ? [
+            await this.prisma.customerRazorpayOrder.findFirst({
+              where: {
+                customerId,
+                bookingId,
+                description: { startsWith: extPrefix },
+              },
+              orderBy: { createdAt: 'desc' },
+            }),
+          ].filter(Boolean) as CustomerRazorpayOrder[]
+        : [];
+
+    if (existingExtOrders.length > 0) {
+      if (
+        existingExtOrders.some(
+          (o) => typeof o.isTestMode === 'boolean' && o.isTestMode !== isTestMode,
+        )
+      ) {
+        throw new ConflictException('Previous payment belongs to a different gateway mode. Contact support before retrying.');
+      }
+      if (existingExtOrders.some((o) => o.status === 'paid')) {
+        throw new ConflictException(
+          'This session extension has already been paid. Refresh status before retrying.',
         );
+      }
+      const existingExtOrder = existingExtOrders[0];
+      for (const ord of existingExtOrders) {
+        const reconciled = await this.reconcileOrderPaymentsWithProvider(ord, {
+          failClosedOnError: true,
+        });
         if (reconciled.alreadyPaid) {
           throw new ConflictException(
             'Payment for this session extension was already captured on Razorpay. Refreshing status.',
           );
         }
-        if (reconciled.pending && (existingExtOrder.status !== 'created' || Math.round(existingExtOrder.amount * 100) !== amountInPaise)) {
+        if (
+          reconciled.pending &&
+          (ord.status !== 'created' ||
+            ord.orderId !== existingExtOrder.orderId ||
+            Math.round(ord.amount * 100) !== amountInPaise)
+        ) {
           throw new ConflictException('Previous Razorpay payment is still processing. Refresh payment status before retrying.');
         }
-        if (existingExtOrder.status === 'created') {
-          if (Math.round(existingExtOrder.amount * 100) === amountInPaise) {
-            const reusedToken = this.createCheckoutSessionToken(
-              existingExtOrder.orderId,
-              customerId,
-            );
-            return {
-              keyId,
-              orderId: existingExtOrder.orderId,
-              amount: amountInPaise,
-              currency: existingExtOrder.currency || 'INR',
-              extensionId: extId,
-              reused: true,
-              isTestMode: Boolean((existingExtOrder as any).isTestMode ?? isTestMode),
-              mode: Boolean((existingExtOrder as any).isTestMode ?? isTestMode)
-                ? 'test'
-                : 'live',
-              testModeLabel: Boolean((existingExtOrder as any).isTestMode ?? isTestMode)
-                ? TEST_MODE_BANNER
-                : null,
-              checkoutPath: `/payments/checkout/${encodeURIComponent(existingExtOrder.orderId)}?token=${encodeURIComponent(reusedToken)}`,
-            };
-          }
-          await this.prisma.customerRazorpayOrder.updateMany?.({
-            where: {
-              customerId,
-              bookingId,
-              status: 'created',
-              description: { startsWith: extPrefix },
-            },
-            data: { status: 'failed', failureReason: 'Extension amount updated' },
-          });
+      }
+      if (existingExtOrder.status === 'created') {
+        if (Math.round(existingExtOrder.amount * 100) === amountInPaise) {
+          const reusedToken = this.createCheckoutSessionToken(
+            existingExtOrder.orderId,
+            customerId,
+          );
+          const reusedIsTest = Boolean((existingExtOrder as any).isTestMode ?? isTestMode);
+          return {
+            keyId,
+            orderId: existingExtOrder.orderId,
+            amount: amountInPaise,
+            currency: existingExtOrder.currency || 'INR',
+            extensionId: extId,
+            reused: true,
+            isTestMode: reusedIsTest,
+            mode: reusedIsTest ? 'test' : 'live',
+            testModeLabel: reusedIsTest ? TEST_MODE_BANNER : null,
+            checkoutPath: `/payments/checkout/${encodeURIComponent(existingExtOrder.orderId)}?token=${encodeURIComponent(reusedToken)}`,
+          };
         }
+        await this.prisma.customerRazorpayOrder.updateMany?.({
+          where: {
+            customerId,
+            bookingId,
+            status: 'created',
+            description: { startsWith: extPrefix },
+          },
+          data: { status: 'failed', failureReason: 'Extension amount updated' },
+        });
       }
     }
 
