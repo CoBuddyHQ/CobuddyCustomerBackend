@@ -1019,10 +1019,6 @@ export class BookingService {
 
     const actualRefundAmount = q.refundableAmount;
     const isProd = process.env.NODE_ENV === 'production';
-    const allowSimulatedRefunds =
-      !isProd &&
-      (process.env.ALLOW_SIMULATED_PAYMENTS === 'true' ||
-        process.env.ALLOW_SIMULATED_REFUNDS === 'true');
 
     // Determine authoritative refund destination (never force wallet refunds!)
     let chosenMethod: 'original_payment' | 'cobuddy_credits' = q.paidWithCredits
@@ -1158,13 +1154,9 @@ export class BookingService {
             providerErrorNote =
               'Payment provider could not process the refund immediately. Your booking is cancelled and the refund is queued for retry — no fake refund was recorded.';
           }
-        } else if (allowSimulatedRefunds) {
-          // Non-prod simulated fallback goes strictly into isolated testCredits (never paidCredits).
-          chosenMethod = 'cobuddy_credits';
-          targetCreditBucket = 'test';
-          refundSourceLabel = 'CoBuddy Credits (Test/Demo)';
         } else {
-          // Gateway unconfigured for original refund: cancel honestly as Refund Pending instead of leaving booking active.
+          // Never silently substitute credits when customer chose Original Payment Method.
+          // Cancel honestly as Pending Retry until the payment provider is configured/reachable.
           providerRefundPendingRetry = true;
           refundSourceLabel = 'Razorpay (Pending Configuration)';
           providerErrorNote =
