@@ -5,6 +5,7 @@ import {
   Post,
   Delete,
   Body,
+  Query,
   Req,
   Optional,
   UseGuards,
@@ -23,6 +24,8 @@ import { ApiTags, ApiBearerAuth, ApiOperation, ApiConsumes } from '@nestjs/swagg
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { ProfileService } from './profile.service';
+import { ProfileChangeRequestService } from './profile-change-request.service';
+import { CreateProfileChangeRequestDto } from './dto/profile-change-request.dto';
 import { UploadsService } from '../uploads/uploads.service';
 import {
   UpdateProfileDto,
@@ -62,6 +65,7 @@ function buildProfileMediaOrigin(req: any): string {
 export class ProfileController {
   constructor(
     private readonly profileService: ProfileService,
+    private readonly changeRequests: ProfileChangeRequestService,
     @Optional() private readonly uploadsService?: UploadsService,
   ) {}
 
@@ -171,7 +175,12 @@ export class ProfileController {
       limits: { fileSize: 10 * 1024 * 1024 },
     }),
   )
-  async uploadPhoto(@CurrentCustomer() customer: any, @UploadedFile() file: any, @Req() req?: any) {
+  async uploadPhoto(
+    @CurrentCustomer() customer: any,
+    @UploadedFile() file: any,
+    @Req() req?: any,
+    @Query('stageOnly') stageOnly?: string,
+  ) {
     validateUpload(file, true);
     if (this.uploadsService?.registerFile) {
       const buffer = this.uploadsService.readDiskBufferAsync
@@ -190,6 +199,9 @@ export class ProfileController {
     const relativePath = `/uploads/profiles/${file.filename}`;
     const origin = buildProfileMediaOrigin(req);
     const photoUrl = origin ? `${origin}${relativePath}` : relativePath;
+    if (String(stageOnly || '').toLowerCase() === 'true') {
+      return { photoUrl, avatar: photoUrl, staged: true };
+    }
     return this.profileService.updatePhoto(customer.id, photoUrl);
   }
 
@@ -221,5 +233,20 @@ export class ProfileController {
   @ApiOperation({ summary: 'Save onboarding or profile selected interests' })
   updateInterests(@CurrentCustomer() customer: any, @Body() body: UpdateInterestsDto) {
     return this.profileService.updateInterests(customer.id, body.interests);
+  }
+
+  @Get('change-requests')
+  @ApiOperation({ summary: 'List my identity/photo profile change review requests' })
+  listProfileChangeRequests(@CurrentCustomer() customer: any) {
+    return this.changeRequests.listMine(customer.id);
+  }
+
+  @Post('change-requests')
+  @ApiOperation({ summary: 'Submit locked identity or verified photo change for Admin review' })
+  createProfileChangeRequest(
+    @CurrentCustomer() customer: any,
+    @Body() dto: CreateProfileChangeRequestDto,
+  ) {
+    return this.changeRequests.createRequest(customer.id, dto);
   }
 }

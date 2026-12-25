@@ -721,3 +721,25 @@ enum RazorpayOrderStatus {
   paid
   failed
 }
+
+model CustomerProfileChangeRequest {
+  id                String    @id @default(uuid())
+  applicantType     String    @default("CUSTOMER")
+  applicantId       String
+  requestedFields   Json
+  previousSnapshot  Json
+  reason            String?
+  status            String    @default("PENDING_REVIEW")
+  reviewNotes       String?
+  reviewedByStaffId String?
+  reviewedByName    String?
+  faceMatchStatus   String?
+  auditLog          Json      @default("[]")
+  decidedAt         DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([applicantId, status])
+  @@index([status, createdAt])
+  @@map("profile_change_requests")
+}
