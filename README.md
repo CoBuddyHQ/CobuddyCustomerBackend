@@ -492,3 +492,11 @@ npm run lint
 * **Releases**: [Customer v1.0.57](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.57) (`bbdc1be`, run `51734181268` **success**, ARM64 `56.39 MB` / x86_64 `61.82 MB` / Universal `162.29 MB`) · [Companion v1.0.119](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.119) (`c31a327`, run `51734191096` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`).
 * **Azure Deploys**: Customer BE `4fa559b` (`51734873387`, **success**), Companion BE `82d574f` (`51736797018`, **success**), Admin `8ef4522` (`51734161851` deploy + `51734161808` Verify **success**).
 * **Changes**: Preserved safe `503` config diagnostics (`HttpExceptionFilter`), filtered offline/stale companions in `DiscoveryService`, added `POST /api/v1/internal/companions/presence` cache invalidation, added per-booking `createOrder` mutex, `pg_advisory_xact_lock` + atomic booking claim before wallet credit debit, pre-claim `refundStatus: 'processing'` lock before Razorpay refund API, delayed-capture `[REFUND REQUIRED]` tagging, and fail-closed production JWT secret checks.
+
+
+---
+
+## 24. December 25, 2026 (Batches 13–14) — 4-Tier Front-Camera Fallback, Cancel CAS, Durable Refund Cron & v1.0.58 / v1.0.120
+
+* **Releases**: [Customer v1.0.58](https://github.com/CoBuddyHQ/CobuddyCustomerIntegration/releases/tag/v1.0.58) (`f644f1b`, run `51738982281` **success**, ARM64 `56.41 MB` / x86_64 `61.83 MB` / Universal `162.31 MB`) · [Companion v1.0.120](https://github.com/CoBuddyHQ/CoBuddyCompanion-Integration/releases/tag/v1.0.120) (`a3c087a`, run `51738993969` **success**, ARM64 `58.02 MB` / x86_64 `63.29 MB` / Universal `165.65 MB`).
+* **Customer BE Changes**: Atomic `updateMany` CAS guard on no-refund cancellation (`5d6648a`, run `51738889448` **success**); durable `@Cron('*/5 * * * *') reconcilePendingRefunds()` checking provider refund lists before retry + surfacing `[REFUND REQUIRED]` delayed captures (Batch 14).
