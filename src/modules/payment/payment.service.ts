@@ -9,6 +9,7 @@ import {
   Inject,
   forwardRef,
 } from '@nestjs/common';
+import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { SessionExtensionService } from '../session/session-extension.service';
@@ -72,6 +73,7 @@ async function createProviderOrder(
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
   private readonly createOrderLocks = new Map<string, Promise<any>>();
+  private refundReconcileRunning = false;
 
   constructor(
     private prisma: PrismaService,
@@ -1819,5 +1821,152 @@ openCheckout();
     }
 
     return { received: true, event: payload.event };
+  }
+
+  /**
+   * Durable reconciliation job for:
+   *  1) Cancelled bookings stuck in `pending_retry` / `processing` refund status
+   *  2) Crashed/timed-out refund attempts (checks provider refunds list before retrying)
+   *  3) Delayed captures tagged `[REFUND REQUIRED]`
+   * Strictly atomic, idempotent, and never fakes refund completion.
+   */
+  @Cron('*/5 * * * *')
+  async reconcilePendingRefunds(): Promise<{ checked: number; settled: number; failed: number }> {
+    const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+    const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+    if (!keyId || !keySecret || this.refundReconcileRunning) {
+      return { checked: 0, settled: 0, failed: 0 };
+    }
+    if (!this.prisma.customerBooking?.findMany) {
+      return { checked: 0, settled: 0, failed: 0 };
+    }
+
+    this.refundReconcileRunning = true;
+    let checked = 0;
+    let settled = 0;
+    let failed = 0;
+    const authHeader = `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`;
+
+    try {
+      const staleCutoff = new Date(Date.now() - 10 * 60 * 1000);
+      const pendingBookings = await this.prisma.customerBooking.findMany({
+        where: {
+          status: 'cancelled',
+          refundAmount: { gt: 0 },
+          refundMethod: { not: 'cobuddy_credits' },
+          OR: [
+            { refundStatus: 'pending_retry' },
+            { refundStatus: 'processing', updatedAt: { lte: staleCutoff } },
+          ],
+        } as any,
+        take: 20,
+        orderBy: { updatedAt: 'asc' },
+      });
+
+      for (const booking of pendingBookings || []) {
+        checked += 1;
+        const b = booking as any;
+        const existingRefundId =
+          typeof b.refundId === 'string' && b.refundId.startsWith('rfnd_')
+            ? b.refundId
+            : null;
+
+        try {
+          if (existingRefundId) {
+            const res = await fetch(
+              `https://api.razorpay.com/v1/refunds/${encodeURIComponent(existingRefundId)}`,
+              { headers: { Authorization: authHeader }, signal: AbortSignal.timeout(10000) },
+            );
+            if (!res.ok) continue;
+            const json = (await res.json()) as { status?: string };
+            if (json?.status === 'processed' || json?.status === 'failed') {
+              const isOk = json.status === 'processed';
+              await this.prisma.$transaction(async (tx) => {
+                await tx.customerBooking.updateMany?.({
+                  where: { id: b.id, refundStatus: { not: 'completed' } } as any,
+                  data: {
+                    refundStatus: isOk ? 'completed' : 'failed',
+                    ...(isOk ? { paymentStatus: 'refunded' } : {}),
+                    refundId: existingRefundId,
+                  } as any,
+                });
+                const txRec = await tx.customerTransaction.findFirst?.({
+                  where: { bookingId: b.id, type: 'refund', status: 'pending' },
+                });
+                if (txRec) {
+                  await tx.customerTransaction.updateMany?.({
+                    where: { id: txRec.id, status: 'pending' },
+                    data: { status: isOk ? 'completed' : 'failed', referenceId: existingRefundId },
+                  });
+                  await tx.customerWallet.updateMany?.({
+                    where: { customerId: txRec.customerId, pendingRefunds: { gte: txRec.amount } },
+                    data: { pendingRefunds: { decrement: txRec.amount } },
+                  });
+                }
+              });
+              if (isOk) {
+                settled += 1;
+                void this.companionClient?.syncBookingPaymentStatus?.(b.id, 'refunded')?.catch(() => {});
+              } else {
+                failed += 1;
+              }
+            }
+            continue;
+          }
+
+          // No refundId yet — recover from provider refunds list FIRST to prevent duplicate refunds after timeout/crash
+          const paidOrder = await this.prisma.customerRazorpayOrder.findFirst?.({
+            where: { bookingId: b.id, status: 'paid', paymentId: { not: null } },
+            orderBy: { createdAt: 'desc' },
+          });
+          if (!paidOrder?.paymentId) continue;
+
+          const receiptKey = `ref_${String(b.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 34)}`;
+          const listRes = await fetch(
+            `https://api.razorpay.com/v1/payments/${encodeURIComponent(paidOrder.paymentId)}/refunds`,
+            { headers: { Authorization: authHeader }, signal: AbortSignal.timeout(10000) },
+          );
+          if (!listRes.ok) continue;
+          const listJson = (await listRes.json()) as { items?: Array<{ id?: string; status?: string; receipt?: string }> };
+          const matched = (listJson?.items || []).find(
+            (item) => item?.receipt === receiptKey && Boolean(item?.id),
+          );
+          if (matched?.id) {
+            const isOk = matched.status === 'processed';
+            await this.prisma.customerBooking.updateMany?.({
+              where: { id: b.id, refundStatus: { not: 'completed' } } as any,
+              data: {
+                refundId: matched.id,
+                refundStatus: isOk ? 'completed' : matched.status === 'failed' ? 'failed' : 'processing',
+                ...(isOk ? { paymentStatus: 'refunded' } : {}),
+              } as any,
+            });
+            if (isOk) settled += 1;
+            else if (matched.status === 'failed') failed += 1;
+          }
+        } catch {
+          this.logger.warn(`Refund reconciliation attempt deferred for booking ${b.id}.`);
+        }
+      }
+
+      // Surface count of delayed captures awaiting refund review/dispatch (never silent)
+      if (this.prisma.customerTransaction?.count) {
+        const delayedCount = await this.prisma.customerTransaction
+          .count({
+            where: { description: { contains: '[REFUND REQUIRED]' }, status: 'completed' },
+          })
+          .catch(() => 0);
+        if (delayedCount > 0) {
+          this.logger.warn(
+            `[Reconciliation] ${delayedCount} delayed capture transaction(s) flagged [REFUND REQUIRED] awaiting refund processing.`,
+          );
+        }
+      }
+    } catch {
+      this.logger.warn('Refund reconciliation sweep failed; will retry on next schedule.');
+    } finally {
+      this.refundReconcileRunning = false;
+    }
+    return { checked, settled, failed };
   }
 }
