@@ -2032,6 +2032,24 @@ export class BookingService {
       refundId: booking.refundId ?? null,
       requestedAt: booking.requestedAt,
       acceptedAt: booking.acceptedAt,
+      ...(() => {
+        if (!booking.acceptedAt || booking.status !== 'accepted' || booking.paymentStatus !== 'pending') {
+          return { paymentDueAt: null, paymentHoldExpired: false };
+        }
+        const acceptedMs = new Date(booking.acceptedAt).getTime();
+        if (!Number.isFinite(acceptedMs) || acceptedMs <= 0) {
+          return { paymentDueAt: null, paymentHoldExpired: false };
+        }
+        const hoursAway = Number.isFinite(startDate.getTime())
+          ? (startDate.getTime() - acceptedMs) / 3_600_000
+          : 24;
+        const holdMinutes = hoursAway <= 2 ? 10 : hoursAway < 24 ? 15 : 30;
+        const dueMs = acceptedMs + holdMinutes * 60_000;
+        return {
+          paymentDueAt: new Date(dueMs).toISOString(),
+          paymentHoldExpired: Date.now() > dueMs,
+        };
+      })(),
       cancelledAt: booking.cancelledAt,
       completedAt: booking.completedAt,
       createdAt: booking.createdAt,
