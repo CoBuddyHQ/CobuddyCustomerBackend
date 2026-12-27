@@ -110,13 +110,18 @@ describe('DiscoveryService companion detail & availability', () => {
   });
 
   it('marks companion slots as unavailable when customer bookings already occupy the slot', async () => {
+    const future = new Date(Date.now() + 2 * 24 * 60 * 60_000);
+    const ymd = future.toISOString().slice(0, 10);
+    const slot10 = `${ymd}T04:30:00.000Z`;
+    const slot11 = `${ymd}T05:30:00.000Z`;
+    const slot12 = `${ymd}T06:30:00.000Z`;
     const prisma = {
       customerBlock: { findFirst: jest.fn().mockResolvedValue(null) },
       customerBooking: {
         findMany: jest.fn().mockResolvedValue([
           {
             id: 'cb-1',
-            date: new Date('2026-12-19T04:30:00.000Z'), // 10:00 AM IST
+            date: new Date(slot10), // 10:00 AM IST
             durationHours: 1,
           },
         ]),
@@ -128,12 +133,13 @@ describe('DiscoveryService companion detail & availability', () => {
         timeZone: 'Asia/Kolkata',
         days: [
           {
-            date: '2026-12-19',
-            dayName: 'Sat',
+            date: ymd,
+            dayName: 'Future',
             status: 'available',
             slots: [
-              { time: '10:00 AM', isoStart: '2026-12-19T04:30:00.000Z', available: true },
-              { time: '11:00 AM', isoStart: '2026-12-19T05:30:00.000Z', available: true },
+              { time: '10:00 AM', isoStart: slot10, available: true },
+              { time: '11:00 AM', isoStart: slot11, available: true },
+              { time: '12:00 PM', isoStart: slot12, available: true },
             ],
           },
         ],
@@ -141,13 +147,15 @@ describe('DiscoveryService companion detail & availability', () => {
     };
     const service = new DiscoveryService(prisma as never, companionClient as never);
     const avail = await service.getCompanionAvailability('comp-shyam', 'cust-1', {
-      startDate: '2026-12-19',
+      startDate: ymd,
       days: 1,
       durationHours: 1,
     });
 
     expect(avail.days[0].slots[0]).toMatchObject({ time: '10:00 AM', available: false, reason: 'Already booked' });
-    expect(avail.days[0].slots[1]).toMatchObject({ time: '11:00 AM', available: true });
+    // 30-min TOTAL buffer gap after 10:00–11:00 blocks 11:00 AM and keeps 12:00 PM open.
+    expect(avail.days[0].slots[1]).toMatchObject({ time: '11:00 AM', available: false, reason: 'Already booked' });
+    expect(avail.days[0].slots[2]).toMatchObject({ time: '12:00 PM', available: true });
   });
 
   it('keeps offline companions in scheduled mode and omits live GPS filters', async () => {

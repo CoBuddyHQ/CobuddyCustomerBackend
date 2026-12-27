@@ -724,6 +724,19 @@ export class PaymentService {
           ].filter(Boolean) as CustomerRazorpayOrder[]
         : [];
 
+    const isPaymentHoldExpired = () => {
+      if (!booking.acceptedAt) return null;
+      const acceptedMs = new Date(booking.acceptedAt).getTime();
+      if (!Number.isFinite(acceptedMs) || acceptedMs <= 0) return null;
+      const startMs = new Date((booking as any).date || 0).getTime();
+      const hoursAway = Number.isFinite(startMs) ? (startMs - acceptedMs) / 3_600_000 : 24;
+      const holdMinutes = hoursAway <= 2 ? 10 : hoursAway < 24 ? 15 : 30;
+      if (Date.now() > acceptedMs + holdMinutes * 60_000) {
+        return holdMinutes;
+      }
+      return null;
+    };
+
     if (existingOrders.length > 0) {
       if (existingOrders.some((o) => o.status === 'paid')) {
         throw new ConflictException(
@@ -767,6 +780,14 @@ export class PaymentService {
             'Previous payment belongs to a different gateway mode. Refresh status before retrying.',
           );
         }
+        if (!latestPending) {
+          const expiredHoldMins = isPaymentHoldExpired();
+          if (expiredHoldMins !== null) {
+            throw new BadRequestException(
+              `The ${expiredHoldMins}-minute payment hold for this accepted booking has expired. Please request a new slot.`,
+            );
+          }
+        }
         if (Math.round(latestOrder.amount * 100) === amountInPaise) {
           const checkoutToken = this.createCheckoutSessionToken(
             latestOrder.orderId,
@@ -799,6 +820,13 @@ export class PaymentService {
           data: { status: 'failed', failureReason: 'Booking price updated' },
         });
       }
+    }
+
+    const expiredHoldMins = isPaymentHoldExpired();
+    if (expiredHoldMins !== null) {
+      throw new BadRequestException(
+        `The ${expiredHoldMins}-minute payment hold for this accepted booking has expired. Please request a new slot.`,
+      );
     }
 
     // Provider receipts have a 40-character limit.

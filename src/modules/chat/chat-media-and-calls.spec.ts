@@ -144,6 +144,7 @@ describe('ChatService deduplication, booking-scoped chat/calls, and ICE/TURN con
           bookingId: 'bk-1',
           status: 'active',
         }),
+        update: jest.fn().mockResolvedValue({}),
       },
       customerBooking: {
         findUnique: jest.fn().mockResolvedValue({
@@ -165,16 +166,6 @@ describe('ChatService deduplication, booking-scoped chat/calls, and ICE/TURN con
           createdAt: new Date(),
         }),
         update: jest.fn().mockImplementation(async ({ data }: any) => ({ id: 'm-1', ...data })),
-      },
-      customerConversation: {
-        findFirst: jest.fn().mockResolvedValue({
-          id: 'conv-1',
-          customerId: 'cust-1',
-          companionId: 'comp-1',
-          bookingId: 'bk-1',
-          status: 'active',
-        }),
-        update: jest.fn().mockResolvedValue({}),
       },
     };
     const service = new ChatService(prisma as any, { broadcastMessageEdited: jest.fn() } as any);

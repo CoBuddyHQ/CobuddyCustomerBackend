@@ -4,6 +4,7 @@ import { CompanionFilterDto } from './dto/discovery.dto';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { ACTIVITY_CATEGORIES } from '../../common/constants/activity-catalog';
 import { SystemController } from '../system/system.controller';
+import { DEFAULT_BOOKING_POLICY, hasSessionGapConflict } from '../booking/booking-policy.util';
 
 export { CompanionFilterDto };
 
@@ -331,15 +332,26 @@ export class DiscoveryService {
       return { startMs, endMs };
     });
 
+    const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
+    const minLeadMs =
+      (DEFAULT_BOOKING_POLICY.minAcceptWindowMinutes +
+        DEFAULT_BOOKING_POLICY.bookNowPayHoldMinutes +
+        DEFAULT_BOOKING_POLICY.travelPrepMinutes) *
+      60 *
+      1000;
+    const nowMs = Date.now();
     const days = upstream.days.map((day: any) => {
       if (!Array.isArray(day.slots) || day.slots.length === 0) return day;
       const slots = day.slots.map((slot: any) => {
         if (!slot.available || !slot.isoStart) return slot;
         const slotStartMs = Date.parse(slot.isoStart);
         if (!Number.isFinite(slotStartMs)) return slot;
+        if (slotStartMs < nowMs + minLeadMs) {
+          return { ...slot, available: false, reason: 'Past or too soon' };
+        }
         const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
-        const overlaps = bookingWindows.some(
-          (w) => w.startMs < slotEndMs && w.endMs > slotStartMs,
+        const overlaps = bookingWindows.some((w) =>
+          hasSessionGapConflict(slotStartMs, slotEndMs, w.startMs, w.endMs, gapMinutes),
         );
         return overlaps
           ? { ...slot, available: false, reason: 'Already booked' }

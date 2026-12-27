@@ -910,6 +910,9 @@ export class BookingService {
 
   // ── GET BOOKING DETAIL ────────────────────────────────────────────────────
   async getBooking(customerId: string, bookingId: string) {
+    if (!this.companionClient?.getCachedMasterBundle?.()) {
+      await this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null);
+    }
     const cleanId = (bookingId || '').trim();
     const booking = await this.prisma.customerBooking.findFirst({
       where: {
@@ -1642,7 +1645,13 @@ export class BookingService {
           ...(final ? { paymentStatus: 'refunded' } : {}),
         } as any,
       });
-      await tx.customerTransaction.updateMany?.({
+      const pendingRefundRows = tx.customerTransaction?.findMany
+        ? await tx.customerTransaction.findMany({
+            where: { bookingId, type: 'refund', status: 'pending' },
+            select: { id: true, amount: true },
+          })
+        : null;
+      const updatedRefundTx = await tx.customerTransaction.updateMany?.({
         where: { bookingId, type: 'refund', status: 'pending' },
         data: {
           referenceId: safeRefund.refundId,
@@ -1651,11 +1660,26 @@ export class BookingService {
           description: `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : nextStatus === 'failed' ? 'Failed' : 'Processing'})`,
         },
       });
-      if (final || nextStatus === 'failed') {
-        await tx.customerWallet.updateMany?.({
-          where: { customerId, pendingRefunds: { gte: amount } },
-          data: { pendingRefunds: { decrement: amount } },
-        });
+      const transitionedCount = Number(updatedRefundTx?.count ?? 0);
+      // Only decrement wallet pendingRefunds when THIS booking's pending refund row(s)
+      // actually transitioned out of 'pending' in this transaction.
+      // Never subtract another booking's pending total on duplicate retry or already-failed receipt.
+      if ((final || nextStatus === 'failed') && transitionedCount > 0) {
+        const transitionedAmount =
+          Array.isArray(pendingRefundRows) && pendingRefundRows.length > 0
+            ? Math.round(
+                pendingRefundRows.reduce(
+                  (sum: number, row: any) => sum + Math.max(0, Number(row?.amount) || 0),
+                  0,
+                ) * 100,
+              ) / 100
+            : amount;
+        if (transitionedAmount > 0) {
+          await tx.customerWallet.updateMany?.({
+            where: { customerId, pendingRefunds: { gte: transitionedAmount } },
+            data: { pendingRefunds: { decrement: transitionedAmount } },
+          });
+        }
       }
     });
 
@@ -1873,11 +1897,32 @@ export class BookingService {
     };
   }
 
+  private resolveVenueCoords(
+    venueId?: string | null,
+    venueName?: string | null,
+  ): { lat: number; lng: number; latitude: number; longitude: number } | null {
+    const bundle = this.companionClient?.getCachedMasterBundle?.();
+    const venues: any[] = Array.isArray(bundle?.venues) ? bundle.venues : [];
+    const normName = String(venueName || '').trim().toLowerCase();
+    const match = venues.find(
+      (v) =>
+        (venueId && v?.id === venueId) ||
+        (normName && String(v?.name || '').trim().toLowerCase() === normName),
+    );
+    const lat = Number(match?.lat ?? match?.latitude);
+    const lng = Number(match?.lng ?? match?.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return { lat, lng, latitude: lat, longitude: lng };
+    }
+    return null;
+  }
+
   // ── HELPER: BUILD RICH STRUCTURED RESPONSE ────────────────────────────────
   private buildBookingResponse(booking: any) {
     const startDate = new Date(booking.date);
     const durationMs = (booking.durationHours || 1) * 60 * 60 * 1000;
     const endDate = new Date(startDate.getTime() + durationMs);
+    const venueCoords = this.resolveVenueCoords(booking.venueId, booking.venueName);
 
     const venueObj = {
       venueId: booking.venueId ?? null,
@@ -1888,6 +1933,7 @@ export class BookingService {
       venueType: booking.venueType,
       meetingPoint: booking.meetingPoint,
       landmark: booking.landmark || '',
+      ...(venueCoords ?? {}),
     };
 
     const activeSession = booking.sessions?.[0];

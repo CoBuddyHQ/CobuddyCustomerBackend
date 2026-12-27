@@ -266,6 +266,20 @@ export class WalletService {
       if (booking.status !== 'accepted') {
         throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
       }
+      // Enforce payment hold deadline (10m Book Now / 15m Same-day / 30m Advance) when acceptedAt is recorded.
+      if (booking.acceptedAt) {
+        const acceptedMs = new Date(booking.acceptedAt).getTime();
+        const startMs = new Date(booking.date || 0).getTime();
+        if (Number.isFinite(acceptedMs) && acceptedMs > 0) {
+          const hoursAway = Number.isFinite(startMs) ? (startMs - acceptedMs) / 3_600_000 : 24;
+          const holdMinutes = hoursAway <= 2 ? 10 : hoursAway < 24 ? 15 : 30;
+          if (Date.now() > acceptedMs + holdMinutes * 60_000) {
+            throw new BadRequestException(
+              `The ${holdMinutes}-minute payment hold for this accepted booking has expired. Please request a new slot.`,
+            );
+          }
+        }
+      }
       const amount = Math.round(Number(booking.totalAmount) * 100) / 100;
       if (!Number.isFinite(amount) || amount <= 0) {
         throw new BadRequestException('Booking amount must be greater than zero.');

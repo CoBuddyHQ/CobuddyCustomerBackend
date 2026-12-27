@@ -48,14 +48,51 @@ export class SessionService {
     return raw || 'pending';
   }
 
+  private resolveVenueCoords(
+    venueId?: string | null,
+    venueName?: string | null,
+  ): { lat: number; lng: number; latitude: number; longitude: number } | null {
+    const bundle = this.companionClient?.getCachedMasterBundle?.();
+    const venues: any[] = Array.isArray(bundle?.venues) ? bundle.venues : [];
+    const normName = String(venueName || '').trim().toLowerCase();
+    const match = venues.find(
+      (v) =>
+        (venueId && v?.id === venueId) ||
+        (normName && String(v?.name || '').trim().toLowerCase() === normName),
+    );
+    const lat = Number(match?.lat ?? match?.latitude);
+    const lng = Number(match?.lng ?? match?.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return { lat, lng, latitude: lat, longitude: lng };
+    }
+    return null;
+  }
+
   // Maps raw session to the frontend Session interface
   private toSessionResponse(session: any) {
     const publicBookingRef = resolvePublicBookingRef(session.booking?.bookingRef);
     const effectiveStatus = this.normalizeSessionStatus(session);
+    const venueCoords = this.resolveVenueCoords(
+      session.booking?.venueId,
+      session.booking?.venueName,
+    );
+    const venuePayload = session.booking
+      ? {
+          venueId: session.booking.venueId ?? null,
+          name: session.booking.venueName ?? null,
+          area: session.booking.venueArea ?? '',
+          city: session.booking.venueCity ?? '',
+          venueType: session.booking.venueType ?? null,
+          meetingPoint: session.booking.meetingPoint ?? null,
+          landmark: session.booking.landmark ?? '',
+          ...(venueCoords ?? {}),
+        }
+      : null;
     const sanitizedBooking = session.booking
       ? {
           ...session.booking,
           bookingRef: publicBookingRef,
+          ...(venuePayload ? { venue: venuePayload } : {}),
         }
       : null;
     const rawDuration =
@@ -94,6 +131,7 @@ export class SessionService {
       tipAmount: session.tipAmount ?? 0,
       companionName: session.booking?.companionName || 'Companion',
       createdAt: session.createdAt?.toISOString(),
+      ...(venuePayload ? { venue: venuePayload } : {}),
       booking: sanitizedBooking,
     };
   }
@@ -175,6 +213,9 @@ export class SessionService {
   }
 
   async getCurrentSession(customerId: string) {
+    if (!this.companionClient?.getCachedMasterBundle?.()) {
+      await this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null);
+    }
     const candidates = this.prisma.customerSession.findMany
       ? await this.prisma.customerSession.findMany({
           where: {
@@ -234,6 +275,9 @@ export class SessionService {
   }
 
   async getSessionById(customerId: string, sessionId: string) {
+    if (!this.companionClient?.getCachedMasterBundle?.()) {
+      await this.companionClient?.getMasterDataBundle?.()?.catch?.(() => null);
+    }
     const session = await this.prisma.customerSession.findFirst({
       where: {
         OR: [{ id: sessionId }, { bookingId: sessionId }],
@@ -321,6 +365,18 @@ export class SessionService {
     if (!booking) throw new NotFoundException('No confirmed booking found for check-in');
     if (booking.paymentStatus !== 'completed' || booking.status === 'accepted') {
       throw new BadRequestException('Complete booking payment before venue check-in');
+    }
+
+    const nowMs = Date.now();
+    const scheduledStartMs = new Date(booking.date || 0).getTime();
+    if (
+      Number.isFinite(scheduledStartMs) &&
+      scheduledStartMs > 0 &&
+      nowMs < scheduledStartMs - 30 * 60 * 1000
+    ) {
+      throw new BadRequestException(
+        'Check-in opens 30 minutes before the scheduled start time.',
+      );
     }
 
     const durationMins = Math.round(Number(booking.durationHours || 1) * 60);

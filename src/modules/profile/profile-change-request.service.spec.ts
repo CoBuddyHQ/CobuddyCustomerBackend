@@ -3,7 +3,7 @@ import { ProfileChangeRequestService } from './profile-change-request.service';
 
 describe('Customer ProfileChangeRequestService', () => {
   const makePrisma = (overrides: Record<string, any> = {}) => {
-    const base = {
+    const base: Record<string, any> = {
       customer: {
         findUnique: jest.fn().mockResolvedValue({
           id: 'cust-1',
@@ -55,8 +55,9 @@ describe('Customer ProfileChangeRequestService', () => {
       name: 'Avinash K Shukla',
       photoUrl: 'https://cdn.example/new.jpg',
     });
-    expect(res.request.previousSnapshot.name).toBe('Avinash Shukla');
-    expect(res.request.previousSnapshot.photoUrl).toBe('https://cdn.example/old.jpg');
+    const prevSnap = (res.request.previousSnapshot ?? {}) as Record<string, any>;
+    expect(prevSnap.name).toBe('Avinash Shukla');
+    expect(prevSnap.photoUrl).toBe('https://cdn.example/old.jpg');
     expect(res.request.faceMatchStatus).toBe('pending_review');
     expect(prisma.customer.update).not.toHaveBeenCalled();
     expect(prisma.customerNotification.create).toHaveBeenCalled();

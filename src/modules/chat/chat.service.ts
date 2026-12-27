@@ -752,20 +752,27 @@ export class ChatService {
       this.chatGateway.broadcastNewMessage(resolvedConvId, formattedMessage, recipientUserId);
 
       // 2. Relay or sync depending on conversation type
+      let relayStatus: 'relayed' | 'failed' | 'not_applicable' = 'not_applicable';
       if (conv.isConcierge) {
         this.syncConciergeMessageToSupport(conv, sender, previewLabel).catch((err) => {
           this.logger.warn(`Failed to sync concierge message to Admin: ${err.message}`);
         });
       } else if (sender.role !== 'companion' && conv.companionId) {
-        this.relayToCompanionBackend(conv, formattedMessage).catch((err) => {
-          this.logger.warn(`Failed to relay message to Companion backend: ${err.message}`);
-        });
+        try {
+          await this.relayToCompanionBackend(conv, formattedMessage);
+          relayStatus = 'relayed';
+        } catch (err: any) {
+          relayStatus = 'failed';
+          this.logger.warn(
+            `Message ${formattedMessage.id} saved, but Companion relay failed: ${err?.message || 'unknown error'}`,
+          );
+        }
       }
 
       // 3. Dispatch offline in-app notification if recipient is offline
       this.dispatchOfflineNotification(conv, sender, previewLabel).catch(() => {});
 
-      return formattedMessage;
+      return { ...formattedMessage, relayStatus };
     };
 
     const promise = executePersist();
@@ -1217,42 +1224,74 @@ export class ChatService {
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
     if (!internalSecret) return;
 
-    await fetch(`${companionApiUrl}/api/v1/internal/chat/event`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Service-Key': internalSecret,
-      },
-      body: JSON.stringify({
-        companionId: conv.companionId,
-        bookingId: conv.bookingId,
-        conversationId: conv.id,
-        event,
-        payload,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(`${companionApiUrl}/api/v1/internal/chat/event`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Internal-Service-Key': internalSecret,
+          },
+          body: JSON.stringify({
+            companionId: conv.companionId,
+            bookingId: conv.bookingId,
+            conversationId: conv.id,
+            event,
+            payload,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          throw new Error(`Companion chat event relay returned HTTP ${res.status}`);
+        }
+        return;
+      } catch (err: any) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+    }
+    throw lastError || new Error('Companion chat event relay failed');
   }
 
   // ── Helper: Relay message to Companion Backend via S2S ─────────────────────
   private async relayToCompanionBackend(conv: any, message: any) {
     const companionApiUrl = (process.env.COMPANION_API_URL || 'http://localhost:4001').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
-    if (!internalSecret) return;
+    if (!internalSecret) {
+      throw new Error('Companion chat relay secret is not configured');
+    }
 
-    await fetch(`${companionApiUrl}/api/v1/internal/chat/relay`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Service-Key': internalSecret,
-      },
-      body: JSON.stringify({
-        bookingId: conv.bookingId,
-        conversationId: conv.id,
-        message,
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
+    let lastError: Error | null = null;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const res = await fetch(`${companionApiUrl}/api/v1/internal/chat/relay`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Internal-Service-Key': internalSecret,
+          },
+          body: JSON.stringify({
+            bookingId: conv.bookingId,
+            conversationId: conv.id,
+            message,
+          }),
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!res.ok) {
+          throw new Error(`Companion chat message relay returned HTTP ${res.status}`);
+        }
+        return;
+      } catch (err: any) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+    }
+    throw lastError || new Error('Companion chat message relay failed');
   }
 
   // ── Helper: Dispatch offline notification ──────────────────────────────────
