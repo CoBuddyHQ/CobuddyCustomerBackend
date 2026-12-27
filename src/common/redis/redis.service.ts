@@ -80,6 +80,21 @@ export class RedisService implements OnModuleDestroy {
     await this.client.del(key);
   }
 
+  async incrWithTtl(key: string, ttlSeconds: number): Promise<number | null> {
+    if (!this.client) return null;
+    const next = await this.client.incr(key);
+    const safeTtl = Math.max(1, Math.floor(ttlSeconds));
+    if (next === 1) {
+      await this.client.expire(key, safeTtl);
+    } else {
+      const ttl = await this.client.ttl(key);
+      if (ttl < 0) {
+        await this.client.expire(key, safeTtl);
+      }
+    }
+    return next;
+  }
+
   onSessionRevoked(listener: SessionRevocationListener): () => void {
     this.revocationListeners.add(listener);
     return () => {

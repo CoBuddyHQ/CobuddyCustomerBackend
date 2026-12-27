@@ -573,7 +573,15 @@ export class SessionService {
       throw new ConflictException('Live location sharing is only allowed during an active session.');
     }
 
-    if (dto.consentGranted === false) {
+    if (dto.consentGranted !== true) {
+      return this.stopSessionLocation(customerId, sessionId, 'consent_revoked');
+    }
+
+    const settings = await this.prisma.customerSetting?.findUnique?.({
+      where: { customerId },
+      select: { locationSharingEnabled: true },
+    });
+    if (settings && settings.locationSharingEnabled === false) {
       return this.stopSessionLocation(customerId, sessionId, 'consent_revoked');
     }
 
@@ -634,6 +642,10 @@ export class SessionService {
       throw new ServiceUnavailableException('Admin safety map did not accept location update.');
     }
 
+    if (this.lastLocationTimestampBySession.size > 5000) {
+      const oldestKey = this.lastLocationTimestampBySession.keys().next().value;
+      if (oldestKey) this.lastLocationTimestampBySession.delete(oldestKey);
+    }
     this.lastLocationTimestampBySession.set(session.id, pingMs);
     return {
       success: true,

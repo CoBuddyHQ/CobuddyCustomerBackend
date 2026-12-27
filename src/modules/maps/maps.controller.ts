@@ -1,43 +1,16 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { MapsService } from './maps.service';
-
-class PlacesQueryDto {
-  @IsString()
-  query: string;
-
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(-90) @Max(90)
-  lat?: number;
-
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
-  lng?: number;
-
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(500) @Max(50000)
-  radiusMeters?: number;
-
-  @IsOptional() @Type(() => Number) @IsNumber() @Min(1) @Max(10)
-  maxResults?: number;
-}
-
-class ComputeRouteDto {
-  @Type(() => Number) @IsNumber() @Min(-90) @Max(90)
-  originLat: number;
-
-  @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
-  originLng: number;
-
-  @Type(() => Number) @IsNumber() @Min(-90) @Max(90)
-  destLat: number;
-
-  @Type(() => Number) @IsNumber() @Min(-180) @Max(180)
-  destLng: number;
-
-  @IsOptional() @IsIn(['DRIVE', 'WALK', 'TRANSIT'])
-  travelMode?: 'DRIVE' | 'WALK' | 'TRANSIT';
-}
+import {
+  ComputeRouteDto,
+  ComputeRouteMatrixDto,
+  ForwardGeocodeDto,
+  PlaceDetailsDto,
+  PlacesQueryDto,
+  ReverseGeocodeDto,
+} from './dto/maps.dto';
 
 @ApiTags('Maps')
 @ApiBearerAuth('customer-jwt')
@@ -54,34 +27,55 @@ export class MapsController {
 
   @Post('places/autocomplete')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Places API (New) autocomplete proxy (cached & quota-guarded)' })
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Places API (New) autocomplete proxy with sessionToken, field mask & quota guard' })
   autocomplete(@Body() dto: PlacesQueryDto) {
     return this.mapsService.autocompletePlaces(dto);
   }
 
   @Post('places/search')
   @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
   @ApiOperation({ summary: 'Places API (New) text search proxy (cached & quota-guarded)' })
   search(@Body() dto: PlacesQueryDto) {
     return this.mapsService.searchPlaces(dto);
   }
 
+  @Post('places/details')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Places API (New) Place Details proxy (minimal field mask + sessionToken)' })
+  placeDetails(@Body() dto: PlaceDetailsDto) {
+    return this.mapsService.getPlaceDetails(dto);
+  }
+
   @Get('geocode/forward')
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
   @ApiOperation({ summary: 'Geocoding API v4 forward address lookup' })
-  forwardGeocode(@Query('address') address: string) {
-    return this.mapsService.geocodeAddress(address);
+  forwardGeocode(@Query() dto: ForwardGeocodeDto) {
+    return this.mapsService.geocodeAddress(dto.address);
   }
 
   @Get('geocode/reverse')
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
   @ApiOperation({ summary: 'Geocoding API v4 reverse lookup (lat/lng → address)' })
-  reverseGeocode(@Query('lat') lat: string, @Query('lng') lng: string) {
-    return this.mapsService.reverseGeocode(Number(lat), Number(lng));
+  reverseGeocode(@Query() dto: ReverseGeocodeDto) {
+    return this.mapsService.reverseGeocode(dto.lat, dto.lng);
   }
 
   @Post('routes')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Routes API v2 computeRoutes proxy (polyline + distance + ETA)' })
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Routes API v2 computeRoutes proxy (honest straight-line fallback on failure)' })
   computeRoute(@Body() dto: ComputeRouteDto) {
     return this.mapsService.computeRoute(dto);
+  }
+
+  @Post('routes/matrix')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({ summary: 'Routes API v2 computeRouteMatrix proxy (capped pairs, straight-line fallback on failure)' })
+  computeRouteMatrix(@Body() dto: ComputeRouteMatrixDto) {
+    return this.mapsService.computeRouteMatrix(dto);
   }
 }

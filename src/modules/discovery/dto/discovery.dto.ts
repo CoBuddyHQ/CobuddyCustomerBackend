@@ -39,12 +39,16 @@ export class CompanionFilterDto {
   @ApiPropertyOptional()
   @Type(() => Number)
   @IsNumber()
+  @Min(-90)
+  @Max(90)
   @IsOptional()
   lat?: number;
 
   @ApiPropertyOptional()
   @Type(() => Number)
   @IsNumber()
+  @Min(-180)
+  @Max(180)
   @IsOptional()
   lng?: number;
 
