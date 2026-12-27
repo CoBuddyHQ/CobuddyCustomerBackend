@@ -479,6 +479,7 @@ export class PaymentService {
     const isExtOrder = Boolean(extId);
 
     let bookingPaymentLinked = true;
+    let bookingHoldExpired = false;
     let extApplied = true;
     if (isExtOrder && extId && this.sessionExtensionService) {
       const extResult = await this.sessionExtensionService.settlePaidExtensionInTx(
@@ -496,22 +497,51 @@ export class PaymentService {
         data: { tipAmount: { increment: order.amount } },
       });
     } else if (order.bookingId) {
-      // Never reopen a cancelled/completed booking on delayed capture.
-      const linked = await tx.customerBooking.updateMany({
-        where: {
-          id: order.bookingId,
-          customerId: order.customerId,
-          status: 'accepted',
-          paymentStatus: 'pending',
-          totalAmount: order.amount,
-        },
-        data: {
-          paymentStatus: 'completed',
-          status: 'confirmed',
-          paymentMode: isTestOrder ? 'test' : 'live',
-        },
-      });
-      bookingPaymentLinked = linked.count === 1;
+      const currentBooking =
+        await tx.customerBooking
+          .findFirst?.({
+            where: { id: order.bookingId, customerId: order.customerId },
+            select: {
+              acceptedAt: true,
+              bookingMode: true,
+              paymentDueAt: true,
+              date: true,
+            },
+          })
+          .catch(() => null);
+      if (currentBooking?.acceptedAt) {
+        const acceptedAtDate = new Date(currentBooking.acceptedAt);
+        if (Number.isFinite(acceptedAtDate.getTime()) && acceptedAtDate.getTime() > 0) {
+          const startDate = new Date((currentBooking as any).date || 0);
+          const { paymentDueAt } = bookingPaymentWindow(
+            currentBooking,
+            acceptedAtDate,
+            startDate,
+          );
+          if (Date.now() >= paymentDueAt.getTime()) {
+            bookingHoldExpired = true;
+            bookingPaymentLinked = false;
+          }
+        }
+      }
+      if (!bookingHoldExpired) {
+        // Never reopen a cancelled/expired/completed booking on delayed capture.
+        const linked = await tx.customerBooking.updateMany({
+          where: {
+            id: order.bookingId,
+            customerId: order.customerId,
+            status: 'accepted',
+            paymentStatus: 'pending',
+            totalAmount: order.amount,
+          },
+          data: {
+            paymentStatus: 'completed',
+            status: 'confirmed',
+            paymentMode: isTestOrder ? 'test' : 'live',
+          },
+        });
+        bookingPaymentLinked = linked.count === 1;
+      }
     } else {
       const creditField = isTestOrder ? 'testCredits' : 'paidCredits';
       await tx.customerWallet.update({
@@ -557,7 +587,7 @@ export class PaymentService {
               : 'Gratuity tip for companion'
             : order.bookingId
               ? !bookingPaymentLinked
-                ? `${isTestOrder ? '[TEST MODE] ' : ''}[REFUND REQUIRED] Delayed capture after booking cancellation/close`
+                ? `${isTestOrder ? '[TEST MODE] ' : ''}[REFUND REQUIRED] ${bookingHoldExpired ? 'Delayed capture after payment hold expired' : 'Delayed capture after booking cancellation/close'}`
                 : isTestOrder
                   ? '[TEST MODE] Captured session payment (no real charge)'
                   : 'Captured session payment'
@@ -2501,7 +2531,14 @@ function openCheckout() {
               amount?: number;
               payment_id?: string;
             };
-            const expectedPaise = toPaise(b.refundAmount);
+            const matchedTxPre = await this.prisma.customerTransaction
+              .findFirst?.({
+                where: { bookingId: b.id, type: 'refund', referenceId: existingRefundId },
+              })
+              .catch(() => null);
+            const expectedPaise = matchedTxPre
+              ? toPaise(matchedTxPre.amount)
+              : toPaise(b.refundAmount);
             if (
               (json.id && json.id !== existingRefundId) ||
               (typeof json.amount === 'number' && json.amount !== expectedPaise)
@@ -2511,33 +2548,59 @@ function openCheckout() {
             }
             if (json?.status === 'processed' || json?.status === 'failed') {
               const isOk = json.status === 'processed';
+              let allRefundsSettled = isOk;
               await this.prisma.$transaction(async (tx) => {
-                await tx.customerBooking.updateMany?.({
-                  where: { id: b.id, refundStatus: { not: 'completed' } } as any,
-                  data: {
-                    refundStatus: isOk ? 'completed' : 'failed',
-                    ...(isOk ? { paymentStatus: 'refunded' } : {}),
-                    refundId: existingRefundId,
-                  } as any,
-                });
-                const txRec = await tx.customerTransaction.findFirst?.({
-                  where: { bookingId: b.id, type: 'refund', status: 'pending' },
-                });
+                const txRec =
+                  (await tx.customerTransaction.findFirst?.({
+                    where: { bookingId: b.id, type: 'refund', referenceId: existingRefundId, status: 'pending' },
+                  })) ??
+                  (await tx.customerTransaction.findFirst?.({
+                    where: { bookingId: b.id, type: 'refund', status: 'pending' },
+                  }));
                 if (txRec) {
-                  await tx.customerTransaction.updateMany?.({
+                  const claimed = await tx.customerTransaction.updateMany?.({
                     where: { id: txRec.id, status: 'pending' },
                     data: { status: isOk ? 'completed' : 'failed', referenceId: existingRefundId },
                   });
-                  await tx.customerWallet.updateMany?.({
-                    where: { customerId: txRec.customerId, pendingRefunds: { gte: txRec.amount } },
-                    data: { pendingRefunds: { decrement: txRec.amount } },
-                  });
+                  if (Number(claimed?.count ?? 0) === 1) {
+                    await tx.customerWallet.updateMany?.({
+                      where: { customerId: txRec.customerId, pendingRefunds: { gte: txRec.amount } },
+                      data: { pendingRefunds: { decrement: txRec.amount } },
+                    });
+                  }
                 }
+                const otherPending = tx.customerTransaction.count
+                  ? await tx.customerTransaction
+                      .count({
+                        where: {
+                          bookingId: b.id,
+                          type: 'refund',
+                          status: { in: ['pending', 'processing'] },
+                          ...(txRec ? { id: { not: txRec.id } } : {}),
+                        },
+                      })
+                      .catch(() => 0)
+                  : 0;
+                if (otherPending > 0) {
+                  allRefundsSettled = false;
+                }
+                await tx.customerBooking.updateMany?.({
+                  where: { id: b.id, refundStatus: { not: 'completed' } } as any,
+                  data: {
+                    refundStatus: allRefundsSettled
+                      ? 'completed'
+                      : isOk
+                        ? 'processing'
+                        : 'failed',
+                    ...(allRefundsSettled ? { paymentStatus: 'refunded' } : {}),
+                    refundId: existingRefundId,
+                  } as any,
+                });
               });
-              if (isOk) {
+              if (allRefundsSettled) {
                 settled += 1;
                 void this.companionClient?.syncBookingPaymentStatus?.(b.id, 'refunded')?.catch(() => {});
-              } else {
+              } else if (!isOk) {
                 failed += 1;
               }
             }
@@ -2546,65 +2609,137 @@ function openCheckout() {
 
           // No refundId yet: lookup FIRST via GET /payments/{id}/refunds.
           // ONLY retry POST with idempotency header when lookup returns HTTP 200 and NO prior refund exists.
-          const paidOrder = await this.prisma.customerRazorpayOrder.findFirst?.({
-            where: { bookingId: b.id, status: 'paid', paymentId: { not: null } },
-            orderBy: { createdAt: 'asc' },
-          });
-          if (!paidOrder?.paymentId) continue;
+          const paidOrders = this.prisma.customerRazorpayOrder.findMany
+            ? await this.prisma.customerRazorpayOrder.findMany({
+                where: { bookingId: b.id, status: 'paid', paymentId: { not: null } },
+                orderBy: { createdAt: 'asc' },
+              })
+            : ((await this.prisma.customerRazorpayOrder.findFirst?.({
+                where: { bookingId: b.id, status: 'paid', paymentId: { not: null } },
+                orderBy: { createdAt: 'asc' },
+              }))
+                ? [
+                    await this.prisma.customerRazorpayOrder.findFirst?.({
+                      where: { bookingId: b.id, status: 'paid', paymentId: { not: null } },
+                      orderBy: { createdAt: 'asc' },
+                    }),
+                  ]
+                : []);
+          if (!paidOrders.length) continue;
 
           const { version: policyVersion } = resolveRefundPolicyVersion(b);
-          const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
-            bookingId: b.id,
-            customerId: b.customerId,
-            paymentId: paidOrder.paymentId,
-            amountPaise: Math.min(toPaise(b.refundAmount), toPaise(paidOrder.amount)),
-            bookingIsTestMode: Boolean(paidOrder.isTestMode ?? b.paymentMode === 'test'),
-            policyVersion,
-            reason: 'Scheduled refund reconciliation retry',
-            keyId,
-            keySecret,
-          });
+          const pendingTxs = this.prisma.customerTransaction.findMany
+            ? await this.prisma.customerTransaction.findMany({
+                where: { bookingId: b.id, type: 'refund', status: 'pending' },
+                orderBy: { createdAt: 'asc' } as any,
+              })
+            : [];
+          let remainingPaise = toPaise(b.refundAmount);
+          let primaryRefundId: string | null = null;
+          let anyOk = false;
+          let anyFailed = false;
+          let anyUnresolved = false;
 
-          if (safeRefund.state === 'deferred_unknown' || safeRefund.state === 'mode_mismatch' || !safeRefund.refundId) {
-            continue;
-          }
+          for (let i = 0; i < paidOrders.length && remainingPaise > 0; i += 1) {
+            const paidOrder = paidOrders[i] as any;
+            if (!paidOrder?.paymentId) {
+              anyUnresolved = true;
+              continue;
+            }
+            const matchingTx =
+              pendingTxs.find(
+                (r: any) =>
+                  paidOrder.orderId &&
+                  String(r.description || '').includes(`[order ${paidOrder.orderId}]`),
+              ) || pendingTxs[i];
+            const attemptPaise = matchingTx
+              ? Math.min(toPaise(matchingTx.amount), toPaise(paidOrder.amount))
+              : Math.min(remainingPaise, toPaise(paidOrder.amount));
+            if (attemptPaise <= 0) continue;
+            remainingPaise -= attemptPaise;
+            const ordSuffix =
+              i === 0 ? '' : String(paidOrder.orderId || `ext${i}`).slice(-8);
+            const cleanId = String(b.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+            const cleanSuffix = ordSuffix
+              ? `_${ordSuffix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 8)}`
+              : '';
+            const receiptKey = `ref_${cleanId.slice(0, 34 - cleanSuffix.length)}${cleanSuffix}`.slice(0, 40);
 
-          const isOk = safeRefund.state === 'processed';
-          const isFailed = safeRefund.state === 'failed';
-          await this.prisma.$transaction(async (tx) => {
-            await tx.customerBooking.updateMany?.({
-              where: { id: b.id, refundStatus: { not: 'completed' } } as any,
-              data: {
-                refundId: safeRefund.refundId,
-                refundStatus: isOk ? 'completed' : isFailed ? 'failed' : 'processing',
-                ...(isOk ? { paymentStatus: 'refunded' } : {}),
-              } as any,
+            const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
+              bookingId: b.id,
+              customerId: b.customerId,
+              paymentId: paidOrder.paymentId,
+              amountPaise: attemptPaise,
+              bookingIsTestMode: Boolean(paidOrder.isTestMode ?? b.paymentMode === 'test'),
+              policyVersion,
+              reason: 'Scheduled refund reconciliation retry',
+              keyId,
+              keySecret,
+              receiptKey,
             });
-            const txRec = await tx.customerTransaction.findFirst?.({
-              where: { bookingId: b.id, type: 'refund', status: 'pending' },
-            });
-            if (txRec) {
-              await tx.customerTransaction.updateMany?.({
-                where: { id: txRec.id, status: 'pending' },
-                data: {
-                  referenceId: safeRefund.refundId,
-                  status: isOk ? 'completed' : isFailed ? 'failed' : 'pending',
-                  paymentSource: safeRefund.isTestMode ? 'Razorpay (Test Mode)' : 'Razorpay',
-                },
-              });
-              if (isOk || isFailed) {
-                await tx.customerWallet.updateMany?.({
-                  where: { customerId: txRec.customerId, pendingRefunds: { gte: txRec.amount } },
-                  data: { pendingRefunds: { decrement: txRec.amount } },
+
+            if (safeRefund.state === 'deferred_unknown' || safeRefund.state === 'mode_mismatch' || !safeRefund.refundId) {
+              anyUnresolved = true;
+              continue;
+            }
+            if (!primaryRefundId) primaryRefundId = safeRefund.refundId;
+            const isOk = safeRefund.state === 'processed';
+            const isFailed = safeRefund.state === 'failed';
+            if (isOk) anyOk = true;
+            if (isFailed) anyFailed = true;
+            if (!isOk && !isFailed) anyUnresolved = true;
+
+            await this.prisma.$transaction(async (tx) => {
+              const txRec =
+                matchingTx ??
+                (await tx.customerTransaction.findFirst?.({
+                  where: { bookingId: b.id, type: 'refund', status: 'pending' },
+                }));
+              if (txRec) {
+                const claimed = await tx.customerTransaction.updateMany?.({
+                  where: { id: txRec.id, status: 'pending' },
+                  data: {
+                    referenceId: safeRefund.refundId,
+                    status: isOk ? 'completed' : isFailed ? 'failed' : 'pending',
+                    paymentSource: safeRefund.isTestMode ? 'Razorpay (Test Mode)' : 'Razorpay',
+                  },
+                });
+                if ((isOk || isFailed) && Number(claimed?.count ?? 0) === 1) {
+                  await tx.customerWallet.updateMany?.({
+                    where: { customerId: txRec.customerId, pendingRefunds: { gte: txRec.amount } },
+                    data: { pendingRefunds: { decrement: txRec.amount } },
+                  });
+                }
+              }
+              if (paidOrder.orderId && tx.customerRazorpayOrder?.updateMany) {
+                await tx.customerRazorpayOrder.updateMany({
+                  where: { orderId: paidOrder.orderId },
+                  data: { refundId: safeRefund.refundId } as any,
                 });
               }
+            });
+          }
+
+          if (primaryRefundId) {
+            const allCompleted = anyOk && !anyUnresolved && !anyFailed && remainingPaise <= 0;
+            await this.prisma.customerBooking.updateMany?.({
+              where: { id: b.id, refundStatus: { not: 'completed' } } as any,
+              data: {
+                refundId: primaryRefundId,
+                refundStatus: allCompleted
+                  ? 'completed'
+                  : anyFailed && !anyUnresolved
+                    ? 'failed'
+                    : 'processing',
+                ...(allCompleted ? { paymentStatus: 'refunded' } : {}),
+              } as any,
+            });
+            if (allCompleted) {
+              settled += 1;
+              void this.companionClient?.syncBookingPaymentStatus?.(b.id, 'refunded')?.catch(() => {});
+            } else if (anyFailed && !anyUnresolved) {
+              failed += 1;
             }
-          });
-          if (isOk) {
-            settled += 1;
-            void this.companionClient?.syncBookingPaymentStatus?.(b.id, 'refunded')?.catch(() => {});
-          } else if (isFailed) {
-            failed += 1;
           }
         } catch {
           this.logger.warn(`Refund reconciliation attempt deferred for booking ${b.id}.`);

@@ -1239,6 +1239,16 @@ export class BookingService {
     let providerRefundPendingRetry = false;
     let refundSourceLabel = 'Razorpay';
     let providerErrorNote: string | null = null;
+    const orderRefundPlans: Array<{
+      orderId?: string | null;
+      paymentId?: string | null;
+      amountPaise: number;
+      refundId: string | null;
+      state: 'completed' | 'processing' | 'pending_retry';
+      isTestMode: boolean;
+      sourceLabel: string;
+      receiptKey: string;
+    }> = [];
 
     if (actualRefundAmount > 0) {
       if (q.paidWithCredits && q.creditPaidBucket) {
@@ -1269,12 +1279,15 @@ export class BookingService {
             : 'CoBuddy Credits (Paid)';
       } else {
         // Default: Original Payment Method via lookup-first safe Razorpay refund helper
-        const primaryPaidOrder = q.primaryOrder;
         const keyId = process.env.RAZORPAY_KEY_ID;
         const keySecret = process.env.RAZORPAY_KEY_SECRET;
         const canIssueProviderRefund =
-          Boolean(primaryPaidOrder?.paymentId) &&
-          !String(primaryPaidOrder?.paymentId || '').startsWith('pay_sim_') &&
+          paidOrders.length > 0 &&
+          paidOrders.some(
+            (ord) =>
+              Boolean(ord?.paymentId) &&
+              !String(ord?.paymentId || '').startsWith('pay_sim_'),
+          ) &&
           Boolean(keyId && keySecret);
 
         if (canIssueProviderRefund) {
@@ -1308,40 +1321,91 @@ export class BookingService {
             providerPreClaimed = true;
           }
 
-          const primaryRefundCapPaise = Math.min(
-            q.refundableAmountPaise,
-            q.primaryCapturedPaise,
-          );
-          const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
-            bookingId,
-            customerId,
-            paymentId: primaryPaidOrder!.paymentId!,
-            amountPaise: primaryRefundCapPaise,
-            bookingIsTestMode: Boolean(
-              primaryPaidOrder?.isTestMode ?? booking.paymentMode === 'test',
-            ),
-            policyVersion: q.policyVersion,
-            reason: dto.reason || 'Customer cancelled',
-            keyId: keyId!,
-            keySecret: keySecret!,
-          });
-
-          if (safeRefund.state === 'processed' || safeRefund.state === 'processing') {
-            providerRefundId = safeRefund.refundId;
-            providerRefundFinal = safeRefund.state === 'processed';
-            refundSourceLabel = safeRefund.isTestMode
-              ? 'Razorpay (Test Mode)'
-              : 'Razorpay';
-          } else {
-            // Lookup failed, mode mismatched, or POST deferred — record honestly as Pending Retry (never fake!).
+          let remainingPaise = q.refundableAmountPaise;
+          for (let i = 0; i < paidOrders.length && remainingPaise > 0; i += 1) {
+            const ord = paidOrders[i];
+            const ordCapPaise = Math.min(remainingPaise, toPaise(ord.amount));
+            if (ordCapPaise <= 0) continue;
+            remainingPaise -= ordCapPaise;
+            const ordSuffix =
+              i === 0 ? '' : String(ord.orderId || `ext${i}`).slice(-8);
+            const receiptKey = makeRefundReceiptKey(bookingId, ordSuffix);
+            const ordIsTest = Boolean(
+              ord.isTestMode ?? booking.paymentMode === 'test',
+            );
+            if (!ord.paymentId || String(ord.paymentId).startsWith('pay_sim_')) {
+              orderRefundPlans.push({
+                orderId: ord.orderId,
+                paymentId: ord.paymentId || null,
+                amountPaise: ordCapPaise,
+                refundId: null,
+                state: 'pending_retry',
+                isTestMode: ordIsTest,
+                sourceLabel: 'Razorpay (Pending Retry)',
+                receiptKey,
+              });
+              providerRefundPendingRetry = true;
+              continue;
+            }
+            const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
+              bookingId,
+              customerId,
+              paymentId: ord.paymentId,
+              amountPaise: ordCapPaise,
+              bookingIsTestMode: ordIsTest,
+              policyVersion: q.policyVersion,
+              reason: dto.reason || 'Customer cancelled',
+              keyId: keyId!,
+              keySecret: keySecret!,
+              receiptKey,
+            });
+            if (safeRefund.state === 'processed' || safeRefund.state === 'processing') {
+              orderRefundPlans.push({
+                orderId: ord.orderId,
+                paymentId: ord.paymentId,
+                amountPaise: ordCapPaise,
+                refundId: safeRefund.refundId,
+                state: safeRefund.state === 'processed' ? 'completed' : 'processing',
+                isTestMode: safeRefund.isTestMode,
+                sourceLabel: safeRefund.isTestMode
+                  ? 'Razorpay (Test Mode)'
+                  : 'Razorpay',
+                receiptKey,
+              });
+            } else {
+              orderRefundPlans.push({
+                orderId: ord.orderId,
+                paymentId: ord.paymentId,
+                amountPaise: ordCapPaise,
+                refundId: null,
+                state: 'pending_retry',
+                isTestMode: safeRefund.isTestMode,
+                sourceLabel:
+                  safeRefund.state === 'mode_mismatch'
+                    ? 'Razorpay (Mode Mismatch — Review)'
+                    : 'Razorpay (Pending Retry)',
+                receiptKey,
+              });
+              providerErrorNote =
+                providerErrorNote ||
+                safeRefund.error ||
+                'Payment provider could not process the refund immediately. Your booking is cancelled and the refund is queued for safe retry.';
+            }
+          }
+          if (remainingPaise > 0) {
             providerRefundPendingRetry = true;
-            refundSourceLabel =
-              safeRefund.state === 'mode_mismatch'
-                ? 'Razorpay (Mode Mismatch — Review)'
-                : 'Razorpay (Pending Retry)';
-            providerErrorNote =
-              safeRefund.error ||
-              'Payment provider could not process the refund immediately. Your booking is cancelled and the refund is queued for safe retry.';
+          }
+          providerRefundId =
+            orderRefundPlans.find((p) => p.refundId)?.refundId ?? null;
+          providerRefundPendingRetry =
+            providerRefundPendingRetry ||
+            orderRefundPlans.some((p) => p.state === 'pending_retry');
+          providerRefundFinal =
+            orderRefundPlans.length > 0 &&
+            !providerRefundPendingRetry &&
+            orderRefundPlans.every((p) => p.state === 'completed');
+          if (orderRefundPlans.length > 0) {
+            refundSourceLabel = orderRefundPlans[0].sourceLabel;
           }
         } else {
           // Never silently substitute credits when customer chose Original Payment Method.
@@ -1452,24 +1516,61 @@ export class BookingService {
             data: { pendingRefunds: { increment: actualRefundAmount } },
           });
         }
-        await tx.customerTransaction.create({
-          data: {
-            customerId,
-            bookingId,
-            type: 'refund',
-            amount: actualRefundAmount,
-            description: providerRefundPendingRetry
-              ? `${isTestRefund ? '[TEST MODE] ' : ''}Cancellation recorded — refund pending retry (${q.refundPercent}% policy)`
-              : isCreditRefund
-                ? `${isTestRefund ? '[TEST/DEMO] ' : ''}Refund to CoBuddy Credits (${targetCreditBucket}) for cancelled booking (${q.refundPercent}% policy)`
-                : `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method for cancelled booking (${q.refundPercent}% policy)`,
-            paymentSource: refundSourceLabel,
-            referenceId: generatedRefundRef,
-            creditBucket: targetCreditBucket,
-            isTestMode: isTestRefund,
-            status: refundStatusValue === 'completed' ? 'completed' : 'pending',
-          } as any,
-        });
+        if (orderRefundPlans.length > 0 && !isCreditRefund) {
+          for (let i = 0; i < orderRefundPlans.length; i += 1) {
+            const plan = orderRefundPlans[i];
+            const planAmount = paiseToRupees(plan.amountPaise);
+            const planRef =
+              plan.refundId ||
+              `PENDING_REF_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 18)}${orderRefundPlans.length > 1 ? `_${i}` : ''}`;
+            const orderTag =
+              orderRefundPlans.length > 1 && plan.orderId
+                ? ` [order ${plan.orderId}]`
+                : '';
+            if (plan.refundId && plan.orderId && tx.customerRazorpayOrder?.updateMany) {
+              await tx.customerRazorpayOrder.updateMany({
+                where: { orderId: plan.orderId },
+                data: { refundId: plan.refundId } as any,
+              });
+            }
+            await tx.customerTransaction.create({
+              data: {
+                customerId,
+                bookingId,
+                type: 'refund',
+                amount: planAmount,
+                description:
+                  plan.state === 'pending_retry'
+                    ? `${plan.isTestMode ? '[TEST MODE] ' : ''}Cancellation recorded — refund pending retry (${q.refundPercent}% policy)${orderTag}`
+                    : `${plan.isTestMode ? '[TEST MODE] ' : ''}Refund to original payment method for cancelled booking (${q.refundPercent}% policy)${orderTag}`,
+                paymentSource: plan.sourceLabel,
+                referenceId: planRef,
+                creditBucket: targetCreditBucket,
+                isTestMode: plan.isTestMode,
+                status: plan.state === 'completed' ? 'completed' : 'pending',
+              } as any,
+            });
+          }
+        } else {
+          await tx.customerTransaction.create({
+            data: {
+              customerId,
+              bookingId,
+              type: 'refund',
+              amount: actualRefundAmount,
+              description: providerRefundPendingRetry
+                ? `${isTestRefund ? '[TEST MODE] ' : ''}Cancellation recorded — refund pending retry (${q.refundPercent}% policy)`
+                : isCreditRefund
+                  ? `${isTestRefund ? '[TEST/DEMO] ' : ''}Refund to CoBuddy Credits (${targetCreditBucket}) for cancelled booking (${q.refundPercent}% policy)`
+                  : `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method for cancelled booking (${q.refundPercent}% policy)`,
+              paymentSource: refundSourceLabel,
+              referenceId: generatedRefundRef,
+              creditBucket: targetCreditBucket,
+              isTestMode: isTestRefund,
+              status: refundStatusValue === 'completed' ? 'completed' : 'pending',
+            } as any,
+          });
+        }
         return nextBooking;
       });
     } else {
@@ -1636,37 +1737,144 @@ export class BookingService {
     }
 
     const { version: policyVersion } = resolveRefundPolicyVersion(booking);
-    const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
-      bookingId,
-      customerId,
-      paymentId: primaryOrder.paymentId,
-      amountPaise: Math.min(toPaise(amount), toPaise(primaryOrder.amount)),
-      bookingIsTestMode: Boolean(
-        primaryOrder.isTestMode ?? booking.paymentMode === 'test',
-      ),
-      policyVersion,
-      reason: 'Customer refund retry',
-      keyId,
-      keySecret,
-    });
+    const existingRefundRows: Array<{
+      id?: string;
+      amount: number;
+      status: string;
+      referenceId?: string | null;
+      description?: string | null;
+    }> = this.prisma.customerTransaction?.findMany
+      ? await this.prisma.customerTransaction.findMany({
+          where: { bookingId, type: 'refund' },
+          orderBy: { createdAt: 'asc' } as any,
+          select: { id: true, amount: true, status: true, referenceId: true, description: true },
+        })
+      : [];
 
-    if (
-      safeRefund.state === 'deferred_unknown' ||
-      safeRefund.state === 'mode_mismatch' ||
-      !safeRefund.refundId
-    ) {
+    const retryPlans: Array<{
+      txId?: string;
+      orderId?: string | null;
+      paymentId: string;
+      amountPaise: number;
+      receiptKey: string;
+      safeRefund: Awaited<ReturnType<typeof lookupAndSafelyIssueRazorpayRefund>>;
+    }> = [];
+
+    const ordersToRetry =
+      paidOrders.length > 0 ? paidOrders : [primaryOrder];
+    const refundableRows = existingRefundRows.filter(
+      (r) => r.status === 'pending' || r.status === 'failed',
+    );
+    const matchedOrderIds = new Set<string>();
+
+    if (refundableRows.length > 1) {
+      for (let i = 0; i < refundableRows.length; i += 1) {
+        const row = refundableRows[i];
+        const ordMatch =
+          ordersToRetry.find(
+            (o) =>
+              o.orderId &&
+              String(row.description || '').includes(`[order ${o.orderId}]`),
+          ) ||
+          ordersToRetry.find(
+            (o, idx) =>
+              !matchedOrderIds.has(String(o.orderId || idx)) &&
+              toPaise(o.amount) === toPaise(row.amount),
+          ) ||
+          ordersToRetry[i];
+        if (!ordMatch?.paymentId) continue;
+        const ordKey = String(ordMatch.orderId || i);
+        matchedOrderIds.add(ordKey);
+        const ordIdx = ordersToRetry.indexOf(ordMatch);
+        const ordSuffix =
+          ordIdx <= 0 ? '' : String(ordMatch.orderId || `ext${ordIdx}`).slice(-8);
+        const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
+          bookingId,
+          customerId,
+          paymentId: ordMatch.paymentId,
+          amountPaise: Math.min(toPaise(row.amount), toPaise(ordMatch.amount)),
+          bookingIsTestMode: Boolean(
+            ordMatch.isTestMode ?? booking.paymentMode === 'test',
+          ),
+          policyVersion,
+          reason: 'Customer refund retry',
+          keyId,
+          keySecret,
+          receiptKey: makeRefundReceiptKey(bookingId, ordSuffix),
+        });
+        retryPlans.push({
+          txId: row.id,
+          orderId: ordMatch.orderId,
+          paymentId: ordMatch.paymentId,
+          amountPaise: Math.min(toPaise(row.amount), toPaise(ordMatch.amount)),
+          receiptKey: makeRefundReceiptKey(bookingId, ordSuffix),
+          safeRefund,
+        });
+      }
+    } else {
+      let remainingPaise = toPaise(amount);
+      for (let i = 0; i < ordersToRetry.length && remainingPaise > 0; i += 1) {
+        const ord = ordersToRetry[i];
+        if (!ord?.paymentId) continue;
+        const ordCapPaise = Math.min(remainingPaise, toPaise(ord.amount));
+        if (ordCapPaise <= 0) continue;
+        remainingPaise -= ordCapPaise;
+        const ordSuffix =
+          i === 0 ? '' : String(ord.orderId || `ext${i}`).slice(-8);
+        const safeRefund = await lookupAndSafelyIssueRazorpayRefund({
+          bookingId,
+          customerId,
+          paymentId: ord.paymentId,
+          amountPaise: ordCapPaise,
+          bookingIsTestMode: Boolean(
+            ord.isTestMode ?? booking.paymentMode === 'test',
+          ),
+          policyVersion,
+          reason: 'Customer refund retry',
+          keyId,
+          keySecret,
+          receiptKey: makeRefundReceiptKey(bookingId, ordSuffix),
+        });
+        retryPlans.push({
+          txId: i === 0 ? refundableRows[0]?.id : undefined,
+          orderId: ord.orderId,
+          paymentId: ord.paymentId,
+          amountPaise: ordCapPaise,
+          receiptKey: makeRefundReceiptKey(bookingId, ordSuffix),
+          safeRefund,
+        });
+      }
+    }
+
+    const usablePlans = retryPlans.filter(
+      (p) =>
+        p.safeRefund.state !== 'deferred_unknown' &&
+        p.safeRefund.state !== 'mode_mismatch' &&
+        Boolean(p.safeRefund.refundId),
+    );
+    if (usablePlans.length === 0) {
       await this.prisma.customerBooking.updateMany({
         where: { id: bookingId, customerId, refundStatus: 'processing' } as any,
         data: { refundStatus: 'pending_retry' } as any,
       });
       throw new ServiceUnavailableException(
-        safeRefund.error ||
+        retryPlans[0]?.safeRefund?.error ||
           'Payment provider refund retry deferred safely. Your booking remains cancelled and refund stays Pending Retry.',
       );
     }
 
-    const final = safeRefund.state === 'processed';
-    const nextStatus = final ? 'completed' : safeRefund.state === 'failed' ? 'failed' : 'processing';
+    const anyDeferred = usablePlans.length < retryPlans.length;
+    const anyFailed = usablePlans.some((p) => p.safeRefund.state === 'failed');
+    const final =
+      !anyDeferred && usablePlans.every((p) => p.safeRefund.state === 'processed');
+    const nextStatus = final
+      ? 'completed'
+      : anyDeferred
+        ? 'pending_retry'
+        : anyFailed
+          ? 'failed'
+          : 'processing';
+    const safeRefund = usablePlans[0].safeRefund;
     const isTestRefund =
       booking.paymentMode === 'test' || safeRefund.isTestMode;
 
@@ -1685,29 +1893,92 @@ export class BookingService {
             select: { id: true, amount: true },
           })
         : [];
-      const targetTxStatus = final ? 'completed' : nextStatus === 'failed' ? 'failed' : 'pending';
-      const nextTxDescription = `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : nextStatus === 'failed' ? 'Failed' : 'Processing'})`;
-      // Conditionally transition each individual pending row (WHERE status = 'pending') inside
-      // this transaction so concurrent retries/webhooks can never double-decrement wallet totals
-      // and never subtract another booking's pending balance or a mutable booking amount.
       let transitionedAmount = 0;
-      for (const row of Array.isArray(pendingRefundRows) ? pendingRefundRows : []) {
-        if (!row?.id) continue;
-        const claimed = await tx.customerTransaction.updateMany?.({
-          where: { id: row.id, bookingId, type: 'refund', status: 'pending' },
-          data: {
-            referenceId: safeRefund.refundId,
-            paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
-            status: targetTxStatus,
-            description: nextTxDescription,
-          },
-        });
-        if (Number(claimed?.count ?? 0) === 1 && (final || nextStatus === 'failed')) {
-          transitionedAmount += Math.max(0, Number(row?.amount) || 0);
+      if (usablePlans.some((p) => p.txId)) {
+        for (const plan of usablePlans) {
+          if (!plan.txId || !plan.safeRefund.refundId) continue;
+          const pFinal = plan.safeRefund.state === 'processed';
+          const pFailed = plan.safeRefund.state === 'failed';
+          const targetTxStatus = pFinal ? 'completed' : pFailed ? 'failed' : 'pending';
+          const planIsTest = booking.paymentMode === 'test' || plan.safeRefund.isTestMode;
+          const nextTxDescription = `${planIsTest ? '[TEST MODE] ' : ''}Refund to original payment method (${pFinal ? 'Completed' : pFailed ? 'Failed' : 'Processing'})${usablePlans.length > 1 && plan.orderId ? ` [order ${plan.orderId}]` : ''}`;
+          const claimed = await tx.customerTransaction.updateMany?.({
+            where: { id: plan.txId, bookingId, type: 'refund', status: 'pending' },
+            data: {
+              referenceId: plan.safeRefund.refundId,
+              paymentSource: planIsTest ? 'Razorpay (Test Mode)' : 'Razorpay',
+              status: targetTxStatus,
+              description: nextTxDescription,
+            },
+          });
+          if (Number(claimed?.count ?? 0) === 1 && (pFinal || pFailed)) {
+            const matchedRow = pendingRefundRows.find((r: any) => r.id === plan.txId);
+            transitionedAmount += Math.max(
+              0,
+              Number(matchedRow?.amount ?? paiseToRupees(plan.amountPaise)) || 0,
+            );
+          }
+          if (plan.orderId && tx.customerRazorpayOrder?.updateMany) {
+            await tx.customerRazorpayOrder.updateMany({
+              where: { orderId: plan.orderId },
+              data: { refundId: plan.safeRefund.refundId } as any,
+            });
+          }
+        }
+      } else {
+        const targetTxStatus = final ? 'completed' : nextStatus === 'failed' ? 'failed' : 'pending';
+        const nextTxDescription = `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : nextStatus === 'failed' ? 'Failed' : 'Processing'})`;
+        for (const row of Array.isArray(pendingRefundRows) ? pendingRefundRows : []) {
+          if (!row?.id) continue;
+          const claimed = await tx.customerTransaction.updateMany?.({
+            where: { id: row.id, bookingId, type: 'refund', status: 'pending' },
+            data: {
+              referenceId: safeRefund.refundId,
+              paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
+              status: targetTxStatus,
+              description: nextTxDescription,
+            },
+          });
+          if (Number(claimed?.count ?? 0) === 1 && (final || nextStatus === 'failed')) {
+            transitionedAmount += Math.max(0, Number(row?.amount) || 0);
+          }
+        }
+      }
+      if (usablePlans.length > 1 && refundableRows.length <= 1 && tx.customerTransaction?.create) {
+        const primaryPlan = usablePlans[0];
+        if (refundableRows[0]?.id && primaryPlan.safeRefund.refundId) {
+          await tx.customerTransaction.updateMany?.({
+            where: { id: refundableRows[0].id },
+            data: { amount: paiseToRupees(primaryPlan.amountPaise) },
+          });
+        }
+        for (let i = 1; i < usablePlans.length; i += 1) {
+          const extra = usablePlans[i];
+          const eFinal = extra.safeRefund.state === 'processed';
+          const eFailed = extra.safeRefund.state === 'failed';
+          if (extra.orderId && tx.customerRazorpayOrder?.updateMany) {
+            await tx.customerRazorpayOrder.updateMany({
+              where: { orderId: extra.orderId },
+              data: { refundId: extra.safeRefund.refundId } as any,
+            });
+          }
+          await tx.customerTransaction.create({
+            data: {
+              customerId,
+              bookingId,
+              type: 'refund',
+              amount: paiseToRupees(extra.amountPaise),
+              description: `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${eFinal ? 'Completed' : eFailed ? 'Failed' : 'Processing'}) [order ${extra.orderId || i}]`,
+              paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
+              referenceId: extra.safeRefund.refundId!,
+              isTestMode: isTestRefund,
+              status: eFinal ? 'completed' : eFailed ? 'failed' : 'pending',
+            } as any,
+          });
         }
       }
       transitionedAmount = Math.round(transitionedAmount * 100) / 100;
-      if ((final || nextStatus === 'failed') && transitionedAmount > 0) {
+      if (transitionedAmount > 0) {
         await tx.customerWallet.updateMany?.({
           where: { customerId, pendingRefunds: { gte: transitionedAmount } },
           data: { pendingRefunds: { decrement: transitionedAmount } },
@@ -1883,6 +2154,8 @@ export class BookingService {
       sessionPassCode: companionResult.sessionPassCode,
       sessionId: companionResult.sessionId || companionResult.session?.id,
       companionId: booking.companionId,
+      acceptedAt: companionResult.acceptedAt || companionResult.request?.respondedAt,
+      paymentDueAt: companionResult.paymentDueAt || companionResult.request?.expiresAt,
       reason: 'Customer declined the counter-offer.',
     });
 
@@ -2122,20 +2395,44 @@ export class BookingService {
       // A prior local counter-offer response may have set the booking to accepted
       // before the Companion callback arrived. Persist its server-issued pass
       // without regressing an existing session status or duplicating notifications.
-      if (status === 'accepted' && effectivePassCode) {
-        await this.prisma.customerSession.upsert({
-          where: {
-            bookingId_customerId: { bookingId, customerId: booking.customerId },
-          },
-          create: {
-            bookingId,
-            customerId: booking.customerId,
-            companionId: booking.companionId,
-            status: 'upcoming',
-            passCode: effectivePassCode,
-          },
-          update: { passCode: effectivePassCode },
-        });
+      if (status === 'accepted') {
+        const backfillAcceptedAt = !booking.acceptedAt && dto.acceptedAt ? new Date(dto.acceptedAt) : null;
+        const backfillPaymentDueAt = !booking.paymentDueAt && dto.paymentDueAt ? new Date(dto.paymentDueAt) : null;
+        if (
+          (backfillAcceptedAt && Number.isFinite(backfillAcceptedAt.getTime())) ||
+          (backfillPaymentDueAt && Number.isFinite(backfillPaymentDueAt.getTime()))
+        ) {
+          await this.prisma.customerBooking.updateMany?.({
+            where: {
+              id: bookingId,
+              status: 'accepted',
+              paymentDueAt: null,
+            },
+            data: {
+              ...(backfillAcceptedAt && Number.isFinite(backfillAcceptedAt.getTime())
+                ? { acceptedAt: backfillAcceptedAt }
+                : {}),
+              ...(backfillPaymentDueAt && Number.isFinite(backfillPaymentDueAt.getTime())
+                ? { paymentDueAt: backfillPaymentDueAt }
+                : {}),
+            },
+          });
+        }
+        if (effectivePassCode) {
+          await this.prisma.customerSession.upsert({
+            where: {
+              bookingId_customerId: { bookingId, customerId: booking.customerId },
+            },
+            create: {
+              bookingId,
+              customerId: booking.customerId,
+              companionId: booking.companionId,
+              status: 'upcoming',
+              passCode: effectivePassCode,
+            },
+            update: { passCode: effectivePassCode },
+          });
+        }
       }
       if (status === 'in_progress') {
         const syncStart = dto.startedAt ? new Date(dto.startedAt) : new Date();
@@ -2216,8 +2513,15 @@ export class BookingService {
       }
       return { success: true, duplicate: true, booking: this.buildBookingResponse(booking) };
     }
-    if (['completed', 'cancelled', 'declined'].includes(booking.status) ||
-      (['confirmed', 'in_progress'].includes(booking.status) && ['accepted', 'counter_proposed'].includes(status))) {
+    if (
+      ['completed', 'cancelled', 'declined', 'expired'].includes(booking.status) ||
+      (status === 'expired' &&
+        (['confirmed', 'in_progress', 'disputed'].includes(booking.status) ||
+          ['completed', 'paid', 'refunded'].includes(
+            String(booking.paymentStatus || '').toLowerCase(),
+          ))) ||
+      (['confirmed', 'in_progress'].includes(booking.status) && ['accepted', 'counter_proposed'].includes(status))
+    ) {
       return { success: true, ignored: true, booking: this.buildBookingResponse(booking) };
     }
     if (status === 'accepted') {
@@ -2332,9 +2636,10 @@ export class BookingService {
             status: 'counter_proposed',
             counterDate: counterStart,
             counterTime: counterStart
-              ? counterStart.toLocaleTimeString([], {
+              ? counterStart.toLocaleTimeString('en-IN', {
                   hour: '2-digit',
                   minute: '2-digit',
+                  timeZone: 'Asia/Kolkata',
                 })
               : undefined,
             counterMessage:
@@ -2517,6 +2822,13 @@ export class BookingService {
       let compRefundStatus: 'none' | 'completed' | 'processing' | 'pending_retry' = 'none';
       let compRefundMethod: 'original_payment' | 'cobuddy_credits' | null = null;
       let compSourceLabel = 'Razorpay';
+      const compOrderRefunds: Array<{
+        orderId?: string | null;
+        amountPaise: number;
+        refundId: string | null;
+        state: 'completed' | 'processing' | 'pending_retry';
+        isTestMode: boolean;
+      }> = [];
 
       if (refundTotal > 0) {
         if (isCreditRefund && qComp.creditPaidBucket) {
@@ -2534,29 +2846,53 @@ export class BookingService {
             let firstRefundId: string | null = null;
             for (let i = 0; i < paidOrders.length; i += 1) {
               const ord = paidOrders[i];
-              if (!ord.paymentId) {
-                anyPendingRetry = true;
-                continue;
-              }
               const orderPaise = toPaise(ord.amount);
               if (orderPaise <= 0) continue;
+              const ordIsTest = Boolean(ord.isTestMode ?? booking.paymentMode === 'test');
+              if (!ord.paymentId) {
+                anyPendingRetry = true;
+                compOrderRefunds.push({
+                  orderId: ord.orderId,
+                  amountPaise: orderPaise,
+                  refundId: null,
+                  state: 'pending_retry',
+                  isTestMode: ordIsTest,
+                });
+                continue;
+              }
+              const ordSuffix =
+                i === 0 ? '' : String(ord.orderId || `ext${i}`).slice(-8);
               const safeOrdRefund = await lookupAndSafelyIssueRazorpayRefund({
                 bookingId,
                 customerId: booking.customerId,
                 paymentId: ord.paymentId,
                 amountPaise: orderPaise,
-                bookingIsTestMode: Boolean(ord.isTestMode ?? booking.paymentMode === 'test'),
+                bookingIsTestMode: ordIsTest,
                 policyVersion: qComp.policyVersion,
                 reason: dto.reason || 'Companion cancelled booking',
                 keyId,
                 keySecret,
-                receiptKey: i === 0 ? makeRefundReceiptKey(bookingId) : makeRefundReceiptKey(bookingId, `ext${i}`),
+                receiptKey: makeRefundReceiptKey(bookingId, ordSuffix),
               });
               if (safeOrdRefund.state === 'processed' || safeOrdRefund.state === 'processing') {
                 if (!firstRefundId) firstRefundId = safeOrdRefund.refundId;
                 if (safeOrdRefund.state === 'processing') anyProcessing = true;
+                compOrderRefunds.push({
+                  orderId: ord.orderId,
+                  amountPaise: orderPaise,
+                  refundId: safeOrdRefund.refundId,
+                  state: safeOrdRefund.state === 'processed' ? 'completed' : 'processing',
+                  isTestMode: safeOrdRefund.isTestMode,
+                });
               } else {
                 anyPendingRetry = true;
+                compOrderRefunds.push({
+                  orderId: ord.orderId,
+                  amountPaise: orderPaise,
+                  refundId: null,
+                  state: 'pending_retry',
+                  isTestMode: safeOrdRefund.isTestMode,
+                });
               }
             }
             compRefundId = firstRefundId;
@@ -2635,22 +2971,50 @@ export class BookingService {
               data: { pendingRefunds: { increment: refundTotal } },
             });
           }
-          await tx.customerTransaction.create({
-            data: {
-              customerId: booking.customerId,
-              bookingId,
-              type: 'refund',
-              amount: refundTotal,
-              description: `${isTestRefund ? '[TEST MODE] ' : ''}100% refund — companion cancelled booking (${compRefundStatus === 'pending_retry' ? 'Pending Retry' : compRefundStatus === 'completed' ? 'Completed' : 'Processing'})`,
-              paymentSource: compSourceLabel,
-              referenceId:
-                compRefundId ||
-                `PENDING_REF_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`,
-              creditBucket: isCreditRefund ? qComp.creditPaidBucket : null,
-              isTestMode: isTestRefund,
-              status: compRefundStatus === 'completed' ? 'completed' : 'pending',
-            } as any,
-          });
+          if (compOrderRefunds.length > 0 && !isCreditRefund) {
+            for (let i = 0; i < compOrderRefunds.length; i += 1) {
+              const cor = compOrderRefunds[i];
+              if (cor.refundId && cor.orderId && tx.customerRazorpayOrder?.updateMany) {
+                await tx.customerRazorpayOrder.updateMany({
+                  where: { orderId: cor.orderId },
+                  data: { refundId: cor.refundId } as any,
+                });
+              }
+              await tx.customerTransaction.create({
+                data: {
+                  customerId: booking.customerId,
+                  bookingId,
+                  type: 'refund',
+                  amount: paiseToRupees(cor.amountPaise),
+                  description: `${cor.isTestMode ? '[TEST MODE] ' : ''}100% refund — companion cancelled booking (${cor.state === 'pending_retry' ? 'Pending Retry' : cor.state === 'completed' ? 'Completed' : 'Processing'})${compOrderRefunds.length > 1 && cor.orderId ? ` [order ${cor.orderId}]` : ''}`,
+                  paymentSource: compSourceLabel,
+                  referenceId:
+                    cor.refundId ||
+                    `PENDING_REF_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 18)}${compOrderRefunds.length > 1 ? `_${i}` : ''}`,
+                  creditBucket: null,
+                  isTestMode: cor.isTestMode,
+                  status: cor.state === 'completed' ? 'completed' : 'pending',
+                } as any,
+              });
+            }
+          } else {
+            await tx.customerTransaction.create({
+              data: {
+                customerId: booking.customerId,
+                bookingId,
+                type: 'refund',
+                amount: refundTotal,
+                description: `${isTestRefund ? '[TEST MODE] ' : ''}100% refund — companion cancelled booking (${compRefundStatus === 'pending_retry' ? 'Pending Retry' : compRefundStatus === 'completed' ? 'Completed' : 'Processing'})`,
+                paymentSource: compSourceLabel,
+                referenceId:
+                  compRefundId ||
+                  `PENDING_REF_${bookingId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`,
+                creditBucket: isCreditRefund ? qComp.creditPaidBucket : null,
+                isTestMode: isTestRefund,
+                status: compRefundStatus === 'completed' ? 'completed' : 'pending',
+              } as any,
+            });
+          }
         }
 
         await tx.customerNotification.create({
@@ -2678,6 +3042,66 @@ export class BookingService {
         }
       }
       this.logger.log(`[S2S] Booking ${bookingId} transitioned to cancelled`);
+    } else if (status === 'expired') {
+      const expireResult = await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.customerBooking.updateMany({
+          where: {
+            id: bookingId,
+            status: { in: ['pending', 'counter_proposed', 'accepted'] },
+            paymentStatus: 'pending',
+          },
+          data: {
+            status: 'expired',
+            cancelReason:
+              dto.reason ||
+              'Payment hold expired before checkout completed. The time slot has been released.',
+          },
+        });
+        if (!claimed.count) {
+          return false;
+        }
+        await tx.customerSession.updateMany({
+          where: {
+            bookingId,
+            status: { in: ['upcoming', 'pre_arrival'] },
+          },
+          data: { status: 'cancelled' },
+        });
+        await (tx as any).customerSessionExtension?.updateMany?.({
+          where: {
+            bookingId,
+            status: { in: ['PENDING', 'ACCEPTED', 'PAYMENT_PENDING', 'FAILED'] },
+          },
+          data: { status: 'EXPIRED', declineReason: 'booking_expired' },
+        }).catch?.(() => {});
+        await tx.customerNotification.create({
+          data: {
+            customerId: booking.customerId,
+            title: 'Booking Request Expired',
+            description:
+              dto.reason ||
+              `Your booking request with ${booking.companionName || 'the companion'} expired and the time slot was released.`,
+            category: 'booking',
+            icon: 'clock-alert',
+            iconColor: '#E67E22',
+            route: 'BookingDetailScreen',
+            stack: 'BookingsTab',
+            routeParams: { bookingId: booking.id, status: 'expired' },
+          },
+        });
+        return true;
+      });
+      if (!expireResult) {
+        return { success: true, ignored: true, booking: this.buildBookingResponse(booking) };
+      }
+      if (this.chatService) {
+        try {
+          await this.chatService.updateBookingConversationStatus(bookingId, 'closed');
+        } catch (err: any) {
+          this.logger.warn(`Failed to update conversation status for expired booking ${bookingId}: ${err.message}`);
+        }
+      }
+      this.logger.log(`[S2S] Booking ${bookingId} transitioned to expired`);
     }
 
     const updated = await this.prisma.customerBooking.findUnique({

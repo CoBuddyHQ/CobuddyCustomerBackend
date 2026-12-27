@@ -648,10 +648,19 @@ describe('BookingService refund quote & cancellation refund methods', () => {
       } as any);
       expect(fetchSpy).toHaveBeenCalledTimes(4);
       expect(tx.customerWallet.upsert).not.toHaveBeenCalled();
+      expect(tx.customerTransaction.create).toHaveBeenCalledTimes(2);
       expect(tx.customerTransaction.create).toHaveBeenCalledWith({
         data: expect.objectContaining({
-          amount: 1994,
+          amount: 1329,
           referenceId: 'rfnd_base_1',
+          status: 'completed',
+          paymentSource: 'Razorpay (Test Mode)',
+        }),
+      });
+      expect(tx.customerTransaction.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          amount: 665,
+          referenceId: 'rfnd_ext_1',
           status: 'completed',
           paymentSource: 'Razorpay (Test Mode)',
         }),

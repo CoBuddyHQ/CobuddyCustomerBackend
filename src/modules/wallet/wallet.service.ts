@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   ServiceUnavailableException,
   Optional,
@@ -266,6 +267,30 @@ export class WalletService {
       }
       if (booking.status !== 'accepted') {
         throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
+      }
+      // Block wallet credit payment if a Razorpay order for this booking is already captured or in-flight.
+      const existingProviderOrders = (await tx.customerRazorpayOrder?.findMany?.({
+        where: {
+          bookingId,
+          customerId,
+          status: { in: ['paid', 'created'] },
+        },
+        select: { orderId: true, status: true, description: true },
+        take: 10,
+      })) || [];
+      const blockingOrder = existingProviderOrders.find(
+        (ord: any) =>
+          !/^(TIP|EXT):/.test(String(ord?.description || '')),
+      );
+      if (blockingOrder) {
+        if (blockingOrder.status === 'paid') {
+          throw new ConflictException(
+            'Payment for this booking was already captured on Razorpay. Refresh status instead of paying with credits.',
+          );
+        }
+        throw new ConflictException(
+          'A Razorpay checkout order is still pending for this booking. Complete, cancel, or reconcile that order before paying with credits.',
+        );
       }
       // Enforce authoritative paymentDueAt (10m Book Now / 15m Same-day / 30m Advance, capped for travel buffer).
       if (booking.acceptedAt) {

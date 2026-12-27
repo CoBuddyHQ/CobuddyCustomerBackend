@@ -226,10 +226,11 @@ export function bookingPaymentWindow(
   booking: { bookingMode?: string | null; paymentDueAt?: Date | string | null },
   acceptedAt: Date,
   startDate: Date,
+  policy?: BookingPolicyConfig,
 ) {
   const mode = booking.bookingMode;
   const fallback = computePaymentDueAt(
-    acceptedAt, startDate, undefined,
+    acceptedAt, startDate, policy,
     mode === 'scheduled' || mode === 'book_now' ? mode : undefined,
   );
   if (!booking.paymentDueAt) return fallback;

@@ -86,8 +86,30 @@ export class ChatService {
   private readonly pendingInboundCalls = new Map<string, { signal: any; expiresAt: number }>();
   private readonly relayAckByMessageId = new Map<
     string,
-    { status: 'relayed' | 'failed'; attempts: number; lastAttemptAt: string; lastError?: string }
+    { status: 'relayed' | 'failed'; attempts: number; lastAttemptAt: string; lastError?: string; expiresAt: number }
   >();
+  private static readonly MAX_RELAY_ACK_ENTRIES = 2000;
+  private static readonly RELAY_ACK_TTL_MS = 30 * 60 * 1000;
+
+  private recordRelayAck(
+    messageId: string,
+    entry: { status: 'relayed' | 'failed'; attempts: number; lastAttemptAt: string; lastError?: string },
+  ) {
+    const now = Date.now();
+    for (const [key, val] of this.relayAckByMessageId.entries()) {
+      if (val.expiresAt <= now) this.relayAckByMessageId.delete(key);
+    }
+    this.relayAckByMessageId.delete(messageId);
+    this.relayAckByMessageId.set(messageId, {
+      ...entry,
+      expiresAt: now + ChatService.RELAY_ACK_TTL_MS,
+    });
+    while (this.relayAckByMessageId.size > ChatService.MAX_RELAY_ACK_ENTRIES) {
+      const oldest = this.relayAckByMessageId.keys().next().value;
+      if (oldest === undefined) break;
+      this.relayAckByMessageId.delete(oldest);
+    }
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -1292,7 +1314,7 @@ export class ChatService {
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
     if (!internalSecret) {
       if (messageId) {
-        this.relayAckByMessageId.set(messageId, {
+        this.recordRelayAck(messageId, {
           status: 'failed',
           attempts: 0,
           lastAttemptAt: new Date().toISOString(),
@@ -1326,8 +1348,15 @@ export class ChatService {
         if (!res.ok) {
           throw new Error(`Companion chat message relay returned HTTP ${res.status}`);
         }
+        const json =
+          typeof res.json === 'function' ? await res.json().catch(() => null) : null;
+        if (json && json.success === false) {
+          throw new Error(
+            String(json.reason || 'Companion chat message relay reported delivery failure'),
+          );
+        }
         if (messageId) {
-          this.relayAckByMessageId.set(messageId, {
+          this.recordRelayAck(messageId, {
             status: 'relayed',
             attempts,
             lastAttemptAt: new Date().toISOString(),
@@ -1345,7 +1374,7 @@ export class ChatService {
       }
     }
     if (messageId) {
-      this.relayAckByMessageId.set(messageId, {
+      this.recordRelayAck(messageId, {
         status: 'failed',
         attempts,
         lastAttemptAt: new Date().toISOString(),
