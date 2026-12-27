@@ -72,4 +72,28 @@ describe('booking-policy.util — locked Book Now / Schedule Later / 30m total g
     expect(cfg.bookNowAcceptMinutes).toBe(20);
     expect(cfg.betweenSessionGapMinutes).toBe(45);
   });
+
+  it('P1 #05: differentiates the exact same 90-min-ahead slot under book_now vs scheduled mode', () => {
+    const now = new Date('2026-12-27T10:00:00.000Z'); // 3:30 PM IST
+    const ninetyMinsLater = new Date(now.getTime() + 90 * 60_000); // 5:00 PM IST
+
+    const bookNow = evaluateBookingTiming(ninetyMinsLater, now, DEFAULT_BOOKING_POLICY, 'book_now');
+    const scheduled = evaluateBookingTiming(ninetyMinsLater, now, DEFAULT_BOOKING_POLICY, 'scheduled');
+
+    expect(bookNow.ok).toBe(true);
+    expect(scheduled.ok).toBe(true);
+    if (!bookNow.ok || !scheduled.ok) return;
+
+    // Book Now: 15m fixed accept, 10m pay hold, cutoff = 90 - (10+30) = 50m -> acceptExpiresAt = +15m
+    expect(bookNow.timing.bookingMode).toBe('book_now');
+    expect(bookNow.timing.acceptMinutesAllowed).toBe(15);
+    expect(bookNow.timing.paymentHoldMinutes).toBe(10);
+    expect(bookNow.timing.acceptExpiresAt.toISOString()).toBe('2026-12-27T10:15:00.000Z');
+
+    // Scheduled (same-day 90m away): 15m pay hold, cutoff = 90 - (15+30) = 45m -> acceptExpiresAt = +45m
+    expect(scheduled.timing.bookingMode).toBe('scheduled');
+    expect(scheduled.timing.paymentHoldMinutes).toBe(15);
+    expect(scheduled.timing.acceptMinutesAllowed).toBe(45);
+    expect(scheduled.timing.acceptExpiresAt.toISOString()).toBe('2026-12-27T10:45:00.000Z');
+  });
 });

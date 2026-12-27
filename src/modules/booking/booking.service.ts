@@ -578,6 +578,35 @@ export class BookingService {
     }
     const bookingTiming = timingEval.timing;
 
+    // P1 #05: Re-validate requested bookingMode eligibility against live Companion status server-side.
+    // Never trust client bookingMode to bypass online/opt-in/vacation rules.
+    if (this.companionClient?.getCompanionById) {
+      const compEligibility = await this.companionClient
+        .getCompanionById(dto.companionId)
+        .catch(() => null);
+      if (compEligibility) {
+        if (bookingTiming.bookingMode === 'book_now') {
+          const bookNowFlag =
+            compEligibility.isBookNowAvailable ??
+            compEligibility.acceptsBookNow ??
+            compEligibility.isOnline;
+          if (bookNowFlag === false) {
+            throw new BadRequestException(
+              'This companion is offline right now. Please switch to Schedule Later to pick an upcoming slot.',
+            );
+          }
+        } else if (bookingTiming.bookingMode === 'scheduled') {
+          if (compEligibility.acceptsScheduled === false) {
+            throw new BadRequestException(
+              compEligibility.unavailableReason === 'vacation_mode'
+                ? 'This companion is currently on vacation and not accepting scheduled bookings.'
+                : 'This companion is not accepting scheduled bookings right now.',
+            );
+          }
+        }
+      }
+    }
+
     const maxDaily = Number(liveBundle?.appConfig?.maxDailyBookingsPerUser);
     if (Number.isFinite(maxDaily) && maxDaily > 0 && this.prisma.customerBooking?.count) {
       const dayStart = new Date();
