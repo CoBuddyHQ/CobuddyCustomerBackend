@@ -287,12 +287,17 @@ export class BookingService {
       cityName = String(comp?.city || comp?.serviceAreas?.[0]?.city || '').trim();
     }
 
+    const trustedLat = Number(matchedVenue?.lat ?? matchedVenue?.latitude);
+    const trustedLng = Number(matchedVenue?.lng ?? matchedVenue?.longitude);
+    const hasTrustedCoords = Number.isFinite(trustedLat) && Number.isFinite(trustedLng);
+
     return {
       venueId: venue?.venueId || matchedVenue?.id || undefined,
       area: venue?.area?.trim() || this.extractCityLabel(matchedArea?.name) || '',
       city: cityName,
       cityId: resolvedCityId || matchedCity?.id || undefined,
       isApproved: Boolean(matchedVenue),
+      ...(hasTrustedCoords ? { lat: trustedLat, lng: trustedLng } : {}),
       customer,
     };
   }
