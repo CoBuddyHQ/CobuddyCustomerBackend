@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
+import { computePaymentDueAt } from '../booking/booking-policy.util';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { SessionExtensionService } from '../session/session-extension.service';
 import type { CustomerRazorpayOrder, Prisma } from '@prisma/client';
@@ -726,12 +727,11 @@ export class PaymentService {
 
     const isPaymentHoldExpired = () => {
       if (!booking.acceptedAt) return null;
-      const acceptedMs = new Date(booking.acceptedAt).getTime();
-      if (!Number.isFinite(acceptedMs) || acceptedMs <= 0) return null;
-      const startMs = new Date((booking as any).date || 0).getTime();
-      const hoursAway = Number.isFinite(startMs) ? (startMs - acceptedMs) / 3_600_000 : 24;
-      const holdMinutes = hoursAway <= 2 ? 10 : hoursAway < 24 ? 15 : 30;
-      if (Date.now() > acceptedMs + holdMinutes * 60_000) {
+      const acceptedAtDate = new Date(booking.acceptedAt);
+      if (!Number.isFinite(acceptedAtDate.getTime()) || acceptedAtDate.getTime() <= 0) return null;
+      const startDate = new Date((booking as any).date || 0);
+      const { holdMinutes, paymentDueAt } = computePaymentDueAt(acceptedAtDate, startDate);
+      if (Date.now() > paymentDueAt.getTime()) {
         return holdMinutes;
       }
       return null;

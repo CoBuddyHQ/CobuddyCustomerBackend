@@ -8,6 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { computePaymentDueAt } from '../booking/booking-policy.util';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 
 @Injectable()
@@ -266,14 +267,13 @@ export class WalletService {
       if (booking.status !== 'accepted') {
         throw new BadRequestException(`Only an accepted booking can be paid (current status: ${booking.status}).`);
       }
-      // Enforce payment hold deadline (10m Book Now / 15m Same-day / 30m Advance) when acceptedAt is recorded.
+      // Enforce authoritative paymentDueAt (10m Book Now / 15m Same-day / 30m Advance, capped for travel buffer).
       if (booking.acceptedAt) {
-        const acceptedMs = new Date(booking.acceptedAt).getTime();
-        const startMs = new Date(booking.date || 0).getTime();
-        if (Number.isFinite(acceptedMs) && acceptedMs > 0) {
-          const hoursAway = Number.isFinite(startMs) ? (startMs - acceptedMs) / 3_600_000 : 24;
-          const holdMinutes = hoursAway <= 2 ? 10 : hoursAway < 24 ? 15 : 30;
-          if (Date.now() > acceptedMs + holdMinutes * 60_000) {
+        const acceptedAtDate = new Date(booking.acceptedAt);
+        const startDate = new Date(booking.date || 0);
+        if (Number.isFinite(acceptedAtDate.getTime()) && acceptedAtDate.getTime() > 0) {
+          const { holdMinutes, paymentDueAt } = computePaymentDueAt(acceptedAtDate, startDate);
+          if (Date.now() > paymentDueAt.getTime()) {
             throw new BadRequestException(
               `The ${holdMinutes}-minute payment hold for this accepted booking has expired. Please request a new slot.`,
             );
