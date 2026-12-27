@@ -343,7 +343,7 @@ describe('CoBuddy 2026-12-27 Flow Audit Regressions (Customer Backend)', () => {
         { text: 'Hello there' },
       );
       expect(sent.relayStatus).toBe('failed');
-      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(3);
     } finally {
       if (prevSecret === undefined) delete process.env.INTERNAL_SERVICE_SECRET;
       else process.env.INTERNAL_SERVICE_SECRET = prevSecret;

@@ -84,6 +84,10 @@ export class ChatService {
   private readonly logger = new Logger(ChatService.name);
   private readonly inFlightClientMessages = new Map<string, Promise<any>>();
   private readonly pendingInboundCalls = new Map<string, { signal: any; expiresAt: number }>();
+  private readonly relayAckByMessageId = new Map<
+    string,
+    { status: 'relayed' | 'failed'; attempts: number; lastAttemptAt: string; lastError?: string }
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -753,16 +757,19 @@ export class ChatService {
 
       // 2. Relay or sync depending on conversation type
       let relayStatus: 'relayed' | 'failed' | 'not_applicable' = 'not_applicable';
+      let relayAttempts = 0;
       if (conv.isConcierge) {
         this.syncConciergeMessageToSupport(conv, sender, previewLabel).catch((err) => {
           this.logger.warn(`Failed to sync concierge message to Admin: ${err.message}`);
         });
       } else if (sender.role !== 'companion' && conv.companionId) {
         try {
-          await this.relayToCompanionBackend(conv, formattedMessage);
+          const ack = await this.relayToCompanionBackend(conv, formattedMessage);
           relayStatus = 'relayed';
+          relayAttempts = ack.attempts;
         } catch (err: any) {
           relayStatus = 'failed';
+          relayAttempts = this.relayAckByMessageId.get(formattedMessage.id)?.attempts ?? 0;
           this.logger.warn(
             `Message ${formattedMessage.id} saved, but Companion relay failed: ${err?.message || 'unknown error'}`,
           );
@@ -772,7 +779,12 @@ export class ChatService {
       // 3. Dispatch offline in-app notification if recipient is offline
       this.dispatchOfflineNotification(conv, sender, previewLabel).catch(() => {});
 
-      return { ...formattedMessage, relayStatus };
+      return {
+        ...formattedMessage,
+        relayStatus,
+        relayRetryable: relayStatus === 'failed',
+        relayAttempts,
+      };
     };
 
     const promise = executePersist();
@@ -1222,10 +1234,13 @@ export class ChatService {
   private async relayChatEventToCompanionBackend(conv: any, event: string, payload: any) {
     const companionApiUrl = (process.env.COMPANION_API_URL || 'http://localhost:4001').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
-    if (!internalSecret) return;
+    if (!internalSecret) {
+      throw new Error('Companion chat event relay secret is not configured');
+    }
 
+    const maxAttempts = 3;
     let lastError: Error | null = null;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         const res = await fetch(`${companionApiUrl}/api/v1/internal/chat/event`, {
           method: 'POST',
@@ -1243,13 +1258,19 @@ export class ChatService {
           signal: AbortSignal.timeout(8000),
         });
         if (!res.ok) {
-          throw new Error(`Companion chat event relay returned HTTP ${res.status}`);
+          const nonRetryable = res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429;
+          lastError = new Error(`Companion chat event relay returned HTTP ${res.status}`);
+          if (nonRetryable) throw lastError;
+          throw lastError;
         }
         return;
       } catch (err: any) {
         lastError = err instanceof Error ? err : new Error(String(err));
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 250));
+        const isNonRetryable = /HTTP 4(?!08|29)\d\d/.test(lastError.message);
+        if (attempt < maxAttempts && !isNonRetryable) {
+          await new Promise((r) => setTimeout(r, 150 * attempt));
+        } else {
+          break;
         }
       }
     }
@@ -1257,25 +1278,47 @@ export class ChatService {
   }
 
   // ── Helper: Relay message to Companion Backend via S2S ─────────────────────
-  private async relayToCompanionBackend(conv: any, message: any) {
+  private async relayToCompanionBackend(
+    conv: any,
+    message: any,
+  ): Promise<{ delivered: boolean; attempts: number; skippedDuplicate: boolean }> {
+    const messageId = String(message?.id || '').trim();
+    const existingAck = messageId ? this.relayAckByMessageId.get(messageId) : undefined;
+    if (existingAck?.status === 'relayed') {
+      return { delivered: true, attempts: existingAck.attempts, skippedDuplicate: true };
+    }
+
     const companionApiUrl = (process.env.COMPANION_API_URL || 'http://localhost:4001').replace(/\/+$/, '');
     const internalSecret = process.env.INTERNAL_SERVICE_SECRET;
     if (!internalSecret) {
+      if (messageId) {
+        this.relayAckByMessageId.set(messageId, {
+          status: 'failed',
+          attempts: 0,
+          lastAttemptAt: new Date().toISOString(),
+          lastError: 'Companion chat relay secret is not configured',
+        });
+      }
       throw new Error('Companion chat relay secret is not configured');
     }
 
+    const maxAttempts = 3;
+    let attempts = 0;
     let lastError: Error | null = null;
-    for (let attempt = 1; attempt <= 2; attempt++) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      attempts = attempt;
       try {
         const res = await fetch(`${companionApiUrl}/api/v1/internal/chat/relay`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'X-Internal-Service-Key': internalSecret,
+            ...(messageId ? { 'X-Idempotency-Key': `chat_relay_${messageId}` } : {}),
           },
           body: JSON.stringify({
             bookingId: conv.bookingId,
             conversationId: conv.id,
+            messageId: messageId || undefined,
             message,
           }),
           signal: AbortSignal.timeout(12000),
@@ -1283,13 +1326,31 @@ export class ChatService {
         if (!res.ok) {
           throw new Error(`Companion chat message relay returned HTTP ${res.status}`);
         }
-        return;
+        if (messageId) {
+          this.relayAckByMessageId.set(messageId, {
+            status: 'relayed',
+            attempts,
+            lastAttemptAt: new Date().toISOString(),
+          });
+        }
+        return { delivered: true, attempts, skippedDuplicate: false };
       } catch (err: any) {
         lastError = err instanceof Error ? err : new Error(String(err));
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 300));
+        const isNonRetryable = /HTTP 4(?!08|29)\d\d/.test(lastError.message);
+        if (attempt < maxAttempts && !isNonRetryable) {
+          await new Promise((r) => setTimeout(r, 200 * attempt));
+        } else {
+          break;
         }
       }
+    }
+    if (messageId) {
+      this.relayAckByMessageId.set(messageId, {
+        status: 'failed',
+        attempts,
+        lastAttemptAt: new Date().toISOString(),
+        lastError: lastError?.message || 'Companion chat message relay failed',
+      });
     }
     throw lastError || new Error('Companion chat message relay failed');
   }
