@@ -2256,14 +2256,25 @@ function openCheckout() {
         }
 
         if (isProcessed) {
-          const updatedTx = txRecord
-            ? await tx.customerTransaction.updateMany?.({
+          // Guard the wallet decrement directly with WHERE status = 'pending' in SQL so
+          // concurrent retries/webhooks cannot double-decrement from a stale pre-tx read.
+          let transitionedFromPending = false;
+          let updatedTx: { count: number } | undefined = { count: 0 };
+          if (txRecord) {
+            const pendingClaim = await tx.customerTransaction.updateMany?.({
+              where: { id: txRecord.id, status: 'pending' },
+              data: { status: 'completed' },
+            });
+            if (Number(pendingClaim?.count ?? 0) === 1) {
+              transitionedFromPending = true;
+              updatedTx = pendingClaim;
+            } else {
+              updatedTx = await tx.customerTransaction.updateMany?.({
                 where: { id: txRecord.id, status: { not: 'completed' } },
                 data: { status: 'completed' },
-              })
-            : { count: 0 };
-          const transitionedFromPending =
-            txRecord?.status === 'pending' && Boolean(updatedTx?.count);
+              });
+            }
+          }
 
           // Record refundId on the specific Razorpay order that was refunded (never lose per-payment refund IDs)
           if (webhookPaymentId && tx.customerRazorpayOrder?.updateMany) {
@@ -2374,18 +2385,28 @@ function openCheckout() {
           };
         }
 
-        // refund.failed — never overwrite a completed or partially refunded booking
-        const updatedTx = txRecord
-          ? await tx.customerTransaction.updateMany?.({
+        // refund.failed — never overwrite a completed or partially refunded booking;
+        // guard wallet decrement directly with WHERE status = 'pending' in SQL.
+        let transitionedFromPending = false;
+        let updatedTx: { count: number } | undefined = { count: 0 };
+        if (txRecord) {
+          const pendingClaim = await tx.customerTransaction.updateMany?.({
+            where: { id: txRecord.id, status: 'pending' },
+            data: { status: 'failed' },
+          });
+          if (Number(pendingClaim?.count ?? 0) === 1) {
+            transitionedFromPending = true;
+            updatedTx = pendingClaim;
+          } else {
+            updatedTx = await tx.customerTransaction.updateMany?.({
               where: {
                 id: txRecord.id,
                 status: { notIn: ['completed', 'failed'] },
               },
               data: { status: 'failed' },
-            })
-          : { count: 0 };
-        const transitionedFromPending =
-          txRecord?.status === 'pending' && Boolean(updatedTx?.count);
+            });
+          }
+        }
         if (targetBookingId) {
           await tx.customerBooking.updateMany?.({
             where: {

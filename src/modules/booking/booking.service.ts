@@ -1650,36 +1650,34 @@ export class BookingService {
             where: { bookingId, type: 'refund', status: 'pending' },
             select: { id: true, amount: true },
           })
-        : null;
-      const updatedRefundTx = await tx.customerTransaction.updateMany?.({
-        where: { bookingId, type: 'refund', status: 'pending' },
-        data: {
-          referenceId: safeRefund.refundId,
-          paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
-          status: final ? 'completed' : nextStatus === 'failed' ? 'failed' : 'pending',
-          description: `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : nextStatus === 'failed' ? 'Failed' : 'Processing'})`,
-        },
-      });
-      const transitionedCount = Number(updatedRefundTx?.count ?? 0);
-      // Only decrement wallet pendingRefunds when THIS booking's pending refund row(s)
-      // actually transitioned out of 'pending' in this transaction.
-      // Never subtract another booking's pending total on duplicate retry or already-failed receipt.
-      if ((final || nextStatus === 'failed') && transitionedCount > 0) {
-        const transitionedAmount =
-          Array.isArray(pendingRefundRows) && pendingRefundRows.length > 0
-            ? Math.round(
-                pendingRefundRows.reduce(
-                  (sum: number, row: any) => sum + Math.max(0, Number(row?.amount) || 0),
-                  0,
-                ) * 100,
-              ) / 100
-            : amount;
-        if (transitionedAmount > 0) {
-          await tx.customerWallet.updateMany?.({
-            where: { customerId, pendingRefunds: { gte: transitionedAmount } },
-            data: { pendingRefunds: { decrement: transitionedAmount } },
-          });
+        : [];
+      const targetTxStatus = final ? 'completed' : nextStatus === 'failed' ? 'failed' : 'pending';
+      const nextTxDescription = `${isTestRefund ? '[TEST MODE] ' : ''}Refund to original payment method (${final ? 'Completed' : nextStatus === 'failed' ? 'Failed' : 'Processing'})`;
+      // Conditionally transition each individual pending row (WHERE status = 'pending') inside
+      // this transaction so concurrent retries/webhooks can never double-decrement wallet totals
+      // and never subtract another booking's pending balance or a mutable booking amount.
+      let transitionedAmount = 0;
+      for (const row of Array.isArray(pendingRefundRows) ? pendingRefundRows : []) {
+        if (!row?.id) continue;
+        const claimed = await tx.customerTransaction.updateMany?.({
+          where: { id: row.id, bookingId, type: 'refund', status: 'pending' },
+          data: {
+            referenceId: safeRefund.refundId,
+            paymentSource: isTestRefund ? 'Razorpay (Test Mode)' : 'Razorpay',
+            status: targetTxStatus,
+            description: nextTxDescription,
+          },
+        });
+        if (Number(claimed?.count ?? 0) === 1 && (final || nextStatus === 'failed')) {
+          transitionedAmount += Math.max(0, Number(row?.amount) || 0);
         }
+      }
+      transitionedAmount = Math.round(transitionedAmount * 100) / 100;
+      if ((final || nextStatus === 'failed') && transitionedAmount > 0) {
+        await tx.customerWallet.updateMany?.({
+          where: { customerId, pendingRefunds: { gte: transitionedAmount } },
+          data: { pendingRefunds: { decrement: transitionedAmount } },
+        });
       }
     });
 
