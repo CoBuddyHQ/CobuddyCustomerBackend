@@ -2338,6 +2338,7 @@ export class BookingService {
       requestedAt: booking.requestedAt,
       acceptedAt: booking.acceptedAt,
       bookingMode: booking.bookingMode ?? null,
+      serverTime: new Date().toISOString(),
       ...(() => {
         if (!booking.acceptedAt || booking.status !== 'accepted' || booking.paymentStatus !== 'pending') {
           return { paymentDueAt: null, paymentHoldExpired: false };
