@@ -117,6 +117,16 @@ export class CashfreeDigiLockerService {
             ? json.message
             : `Provider returned HTTP ${res.status}.`;
         this.logger.warn(`Cashfree DigiLocker ${method} ${safeRoute} returned HTTP ${res.status}.`);
+        if (json?.code === 'ip_validation_failed') {
+          throw new ServiceUnavailableException(
+            'DigiLocker provider IP whitelist is pending. Your account remains pending verification.',
+          );
+        }
+        if (res.status === 429) {
+          throw new ServiceUnavailableException(
+            'Verification provider rate limit reached. Please try later; your verification is still pending.',
+          );
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 401 && res.status !== 403) {
           throw new BadRequestException(sanitizedMsg);
         }

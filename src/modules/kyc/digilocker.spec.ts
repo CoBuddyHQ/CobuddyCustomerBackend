@@ -40,6 +40,23 @@ describe('Customer Cashfree DigiLocker V2 flow', () => {
     jest.restoreAllMocks();
   });
 
+  it.each([403, 429])('leaves verification pending on provider HTTP %i without exposing provider details or retrying', async (status) => {
+    const fetchMock = jest.spyOn(global, 'fetch' as any).mockResolvedValue({
+      ok: false,
+      status,
+      json: async () => ({
+        code: status === 403 ? 'ip_validation_failed' : 'rate_limit_exceeded',
+        message: 'provider-private-details 192.0.2.1',
+      }),
+    } as any);
+    const expected = status === 403 ? /IP whitelist is pending/ : /rate limit reached/;
+    await expect(cashfree.getDigiLockerStatus('dummy-test-id')).rejects.toThrow(expected);
+    await expect(
+      cashfree.createDigiLockerUrl('dummy-test-id', 'https://example.com/return'),
+    ).rejects.toThrow(expected);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('rejects initiating DigiLocker without consent', async () => {
     await expect(
       service.startDigiLockerAadhaar('cus-1', { consentAccepted: false }),
