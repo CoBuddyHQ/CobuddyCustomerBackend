@@ -282,7 +282,7 @@ export class DiscoveryService {
   async getCompanionAvailability(
     companionId: string,
     customerId?: string,
-    query?: { startDate?: string; days?: number; durationHours?: number },
+    query?: { startDate?: string; days?: number; durationHours?: number; bookingMode?: string },
   ) {
     if (customerId) {
       const isBlocked = await this.prisma.customerBlock?.findFirst?.({

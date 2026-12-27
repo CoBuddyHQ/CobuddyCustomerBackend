@@ -1,9 +1,17 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber } from 'class-validator';
+import { IsString, IsDateString, IsNotEmpty, IsOptional, IsNumber } from 'class-validator';
 
 export class InternalStatusUpdateDto {
   @IsString()
   @IsNotEmpty()
   status: string;
+
+  @IsOptional()
+  @IsDateString()
+  acceptedAt?: string;
+
+  @IsOptional()
+  @IsDateString()
+  paymentDueAt?: string;
 
   @IsOptional()
   @IsString()

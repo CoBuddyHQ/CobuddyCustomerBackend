@@ -267,7 +267,7 @@ export class CompanionClientService {
   // ── GET /api/v1/internal/companions/:id/availability ────────────────────────
   async getCompanionAvailability(
     companionId: string,
-    query?: { startDate?: string; days?: number; durationHours?: number },
+    query?: { startDate?: string; days?: number; durationHours?: number; bookingMode?: string },
   ) {
     const correlationId = crypto.randomUUID();
     const url = new URL(
@@ -275,6 +275,7 @@ export class CompanionClientService {
     );
     if (query?.startDate) url.searchParams.set('startDate', query.startDate);
     if (query?.days) url.searchParams.set('days', String(query.days));
+    if (query?.bookingMode) url.searchParams.set('bookingMode', query.bookingMode);
     if (query?.durationHours) url.searchParams.set('durationHours', String(query.durationHours));
 
     try {

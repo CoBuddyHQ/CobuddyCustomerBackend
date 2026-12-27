@@ -99,11 +99,13 @@ export class DiscoveryController {
     @Query('startDate') startDate?: string,
     @Query('days') days?: string,
     @Query('durationHours') durationHours?: string,
+    @Query('bookingMode') bookingMode?: string,
   ) {
     return this.discoveryService.getCompanionAvailability(id, customer?.id, {
       startDate,
       days: days ? Number(days) : undefined,
       durationHours: durationHours ? Number(durationHours) : undefined,
+      ...(bookingMode === 'scheduled' || bookingMode === 'book_now' ? { bookingMode } : {}),
     });
   }
 

@@ -29,7 +29,7 @@ import {
 import { InternalStatusUpdateDto } from './dto/internal-status-update.dto';
 import { ACTIVITY_MULTIPLIERS } from '../../common/constants/activity-catalog';
 import {
-  computePaymentDueAt,
+  bookingPaymentWindow,
   evaluateBookingTiming,
   hasSessionGapConflict,
   resolveBookingPolicy,
@@ -719,6 +719,7 @@ export class BookingService {
       const availRes = await this.companionClient
         .getCompanionAvailability(dto.companionId, {
           startDate: dto.date,
+          bookingMode: bookingTiming.bookingMode,
           days: 1,
           durationHours,
         })
@@ -733,10 +734,7 @@ export class BookingService {
       }
       const dayEntry = Array.isArray(availRes?.days) ? availRes.days[0] : null;
       if (dayEntry) {
-        const blockedStatuses =
-          bookingTiming.bookingMode === 'book_now'
-            ? ['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots']
-            : ['vacation', 'blocked_date', 'day_off', 'no_slots'];
+        const blockedStatuses = ['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'];
         if (blockedStatuses.includes(dayEntry.status)) {
           throw new ConflictException(
             dayEntry.reason || 'Selected time slot is no longer available.',
@@ -778,7 +776,7 @@ export class BookingService {
         );
       return {
         ...this.buildBookingResponse(existingDuplicate),
-        bookingMode: bookingTiming.bookingMode,
+        bookingMode: existingDuplicate.bookingMode ?? bookingTiming.bookingMode,
         acceptExpiresAt: bookingTiming.acceptExpiresAt.toISOString(),
         paymentHoldMinutes: bookingTiming.paymentHoldMinutes,
         betweenSessionGapMinutes: gapMinutes,
@@ -794,6 +792,7 @@ export class BookingService {
           const created = await tx.customerBooking.create({
             data: {
               bookingRef: generatedRef,
+              bookingMode: bookingTiming.bookingMode,
               customerId,
               companionId: dto.companionId,
               companionName: dto.companionName,
@@ -2065,6 +2064,7 @@ export class BookingService {
       refundId: booking.refundId ?? null,
       requestedAt: booking.requestedAt,
       acceptedAt: booking.acceptedAt,
+      bookingMode: booking.bookingMode ?? null,
       ...(() => {
         if (!booking.acceptedAt || booking.status !== 'accepted' || booking.paymentStatus !== 'pending') {
           return { paymentDueAt: null, paymentHoldExpired: false };
@@ -2073,10 +2073,10 @@ export class BookingService {
         if (!Number.isFinite(acceptedAtDate.getTime()) || acceptedAtDate.getTime() <= 0) {
           return { paymentDueAt: null, paymentHoldExpired: false };
         }
-        const { paymentDueAt } = computePaymentDueAt(acceptedAtDate, startDate);
+        const { paymentDueAt } = bookingPaymentWindow(booking, acceptedAtDate, startDate);
         return {
           paymentDueAt: paymentDueAt.toISOString(),
-          paymentHoldExpired: Date.now() > paymentDueAt.getTime(),
+          paymentHoldExpired: Date.now() >= paymentDueAt.getTime(),
         };
       })(),
       cancelledAt: booking.cancelledAt,
@@ -2231,7 +2231,8 @@ export class BookingService {
           where: { id: bookingId, status: booking.status },
           data: {
             status: 'accepted',
-            acceptedAt: new Date(),
+            acceptedAt: dto.acceptedAt ? new Date(dto.acceptedAt) : new Date(),
+            paymentDueAt: dto.paymentDueAt ? new Date(dto.paymentDueAt) : null,
             ...(booking.counterDate ? { date: booking.counterDate } : {}),
             ...(booking.counterTime ? { time: booking.counterTime } : {}),
             ...(booking.counterVenueName
@@ -2844,7 +2845,7 @@ export class BookingService {
       language: preferredLanguage,
       estimatedEarning: booking.baseTotal,
       customerNote: booking.specialInstructions || undefined,
-      bookingMode: timing?.bookingMode ?? 'scheduled',
+      bookingMode: booking.bookingMode ?? timing?.bookingMode ?? 'scheduled',
       paymentHoldMinutes: timing?.paymentHoldMinutes ?? 30,
       expiresAt: (
         timing?.acceptExpiresAt ??

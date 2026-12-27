@@ -1,0 +1,1 @@
+ALTER TABLE "customer_bookings" ADD COLUMN IF NOT EXISTS "bookingMode" TEXT, ADD COLUMN IF NOT EXISTS "paymentDueAt" TIMESTAMP(3);

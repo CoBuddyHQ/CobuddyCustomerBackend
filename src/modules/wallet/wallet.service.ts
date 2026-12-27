@@ -8,7 +8,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { computePaymentDueAt } from '../booking/booking-policy.util';
+import { bookingPaymentWindow } from '../booking/booking-policy.util';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 
 @Injectable()
@@ -272,8 +272,8 @@ export class WalletService {
         const acceptedAtDate = new Date(booking.acceptedAt);
         const startDate = new Date(booking.date || 0);
         if (Number.isFinite(acceptedAtDate.getTime()) && acceptedAtDate.getTime() > 0) {
-          const { holdMinutes, paymentDueAt } = computePaymentDueAt(acceptedAtDate, startDate);
-          if (Date.now() > paymentDueAt.getTime()) {
+          const { holdMinutes, paymentDueAt } = bookingPaymentWindow(booking, acceptedAtDate, startDate);
+          if (Date.now() >= paymentDueAt.getTime()) {
             throw new BadRequestException(
               `The ${holdMinutes}-minute payment hold for this accepted booking has expired. Please request a new slot.`,
             );

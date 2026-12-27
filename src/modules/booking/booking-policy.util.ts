@@ -220,3 +220,23 @@ export function hasSessionGapConflict(
   const gapMs = Math.max(0, totalGapMinutes) * 60_000;
   return newStartMs < existingEndMs + gapMs && existingStartMs < newEndMs + gapMs;
 }
+
+// Use the Companion reservation deadline even when a delayed sync crosses a mode boundary.
+export function bookingPaymentWindow(
+  booking: { bookingMode?: string | null; paymentDueAt?: Date | string | null },
+  acceptedAt: Date,
+  startDate: Date,
+) {
+  const mode = booking.bookingMode;
+  const fallback = computePaymentDueAt(
+    acceptedAt, startDate, undefined,
+    mode === 'scheduled' || mode === 'book_now' ? mode : undefined,
+  );
+  if (!booking.paymentDueAt) return fallback;
+  const paymentDueAt = new Date(booking.paymentDueAt);
+  if (!Number.isFinite(paymentDueAt.getTime())) return fallback;
+  return {
+    paymentDueAt,
+    holdMinutes: Math.max(0, Math.round((paymentDueAt.getTime() - acceptedAt.getTime()) / 60_000)),
+  };
+}

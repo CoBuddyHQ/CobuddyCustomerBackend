@@ -1,5 +1,6 @@
 import {
   DEFAULT_BOOKING_POLICY,
+  bookingPaymentWindow,
   evaluateBookingTiming,
   hasSessionGapConflict,
   resolveBookingPolicy,
@@ -95,5 +96,25 @@ describe('booking-policy.util — locked Book Now / Schedule Later / 30m total g
     expect(scheduled.timing.paymentHoldMinutes).toBe(15);
     expect(scheduled.timing.acceptMinutesAllowed).toBe(45);
     expect(scheduled.timing.acceptExpiresAt.toISOString()).toBe('2026-12-27T10:45:00.000Z');
+  });
+});
+
+describe('accepted booking payment deadline', () => {
+  const accepted = new Date('2026-12-27T06:30:00.000Z');
+  const start = new Date(+accepted + 90 * 60_000);
+
+  it('keeps a scheduled hold even inside the Book Now window', () => {
+    expect(bookingPaymentWindow({ bookingMode: 'scheduled' }, accepted, start).holdMinutes).toBe(15);
+    expect(bookingPaymentWindow({ bookingMode: 'book_now' }, accepted, start).holdMinutes).toBe(10);
+  });
+
+  it('uses the stored deadline from Companion even with custom timing', () => {
+    const due = new Date(+accepted + 12 * 60_000);
+    expect(bookingPaymentWindow({ paymentDueAt: due.toISOString() }, accepted, start))
+      .toEqual({ paymentDueAt: due, holdMinutes: 12 });
+  });
+
+  it('infers timing for old rows without a stored mode or deadline', () => {
+    expect(bookingPaymentWindow({}, accepted, start).holdMinutes).toBe(10);
   });
 });

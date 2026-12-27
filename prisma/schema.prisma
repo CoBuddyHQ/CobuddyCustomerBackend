@@ -162,6 +162,8 @@ model CustomerFavorite {
 }
 
 model CustomerBooking {
+  bookingMode           String?
+  paymentDueAt          DateTime?
   id                   String                  @id @default(uuid())
   bookingRef           String                  @unique @default(uuid())
   customerId           String
