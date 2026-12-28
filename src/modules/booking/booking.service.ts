@@ -32,6 +32,7 @@ import {
   bookingPaymentWindow,
   evaluateBookingTiming,
   hasSessionGapConflict,
+  isAllowedDurationHours,
   resolveBookingPolicy,
   type ComputedBookingTiming,
 } from './booking-policy.util';
@@ -573,14 +574,21 @@ export class BookingService {
     const activityTitle = dto.activityName;
     const liveBundle = pricing._bundle;
     const bookingPolicy = resolveBookingPolicy(liveBundle?.systemConfig);
+    if (!isAllowedDurationHours(durationHours, bookingPolicy)) {
+      throw new BadRequestException({
+        message: `Booking duration must be one of: ${bookingPolicy.durationOptionsHours.join(', ')} hour(s).`,
+        code: 'INVALID_DURATION',
+      });
+    }
     const timingEval = evaluateBookingTiming(
       startDate,
       new Date(),
       bookingPolicy,
       (dto as any).bookingMode,
+      durationHours,
     );
     if (!timingEval.ok) {
-      throw new BadRequestException(timingEval.message);
+      throw new BadRequestException({ message: timingEval.message, code: timingEval.code });
     }
     const bookingTiming = timingEval.timing;
 

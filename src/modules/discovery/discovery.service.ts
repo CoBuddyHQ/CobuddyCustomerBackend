@@ -1,10 +1,18 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CompanionFilterDto } from './dto/discovery.dto';
 import { CompanionClientService } from '../companion-client/companion-client.service';
 import { ACTIVITY_CATEGORIES } from '../../common/constants/activity-catalog';
 import { SystemController } from '../system/system.controller';
-import { DEFAULT_BOOKING_POLICY, hasSessionGapConflict } from '../booking/booking-policy.util';
+import {
+  BOOKING_POLICY_VERSION,
+  DEFAULT_BOOKING_POLICY,
+  getLocalCalendarDayIndex,
+  hasSessionGapConflict,
+  isAllowedDurationHours,
+  isValidTimeZone,
+  resolveBookingPolicy,
+} from '../booking/booking-policy.util';
 
 export { CompanionFilterDto };
 
@@ -293,6 +301,16 @@ export class DiscoveryService {
       }
     }
 
+    const bundle = await this.companionClient.getMasterDataBundle?.().catch(() => null);
+    const policy = resolveBookingPolicy(bundle?.systemConfig);
+    const requestedDurationHrs =
+      query?.durationHours !== undefined && query?.durationHours !== null ? Number(query.durationHours) : 1;
+    if (!Number.isFinite(requestedDurationHrs) || !isAllowedDurationHours(requestedDurationHrs, policy)) {
+      throw new BadRequestException(
+        `Duration must be one of: ${(policy.durationOptionsHours || [1, 2, 3]).join(', ')} hour(s).`,
+      );
+    }
+
     const upstream = await this.companionClient.getCompanionAvailability(
       companionId,
       query,
@@ -301,10 +319,18 @@ export class DiscoveryService {
       return upstream;
     }
 
-    const durationMinutes = Math.min(
-      Math.max(Math.round((Number(query?.durationHours) || 1) * 60), 60),
-      8 * 60,
-    );
+    const now = new Date();
+    const nowMs = now.getTime();
+    const timeZone = isValidTimeZone(policy.timezone) ? policy.timezone : DEFAULT_BOOKING_POLICY.timezone;
+    const todayIdx = getLocalCalendarDayIndex(now, timeZone);
+    const requestedMode =
+      query?.bookingMode === 'book_now' || query?.bookingMode === 'scheduled'
+        ? query.bookingMode
+        : upstream.bookingMode === 'book_now' || upstream.bookingMode === 'scheduled'
+          ? upstream.bookingMode
+          : undefined;
+    const isBookNow = requestedMode === 'book_now';
+    const durationMinutes = Math.round(requestedDurationHrs * 60);
     const firstDate = upstream.days[0]?.date;
     const lastDate = upstream.days[upstream.days.length - 1]?.date;
     if (!firstDate || !lastDate) return upstream;
@@ -322,55 +348,104 @@ export class DiscoveryService {
       })
       .catch(() => []);
 
-    if (!blockingCustomerBookings.length) {
-      return upstream;
-    }
-
     const bookingWindows = blockingCustomerBookings.map((b: any) => {
       const startMs = new Date(b.date).getTime();
       const endMs = startMs + Math.max(1, Number(b.durationHours) || 1) * 60 * 60 * 1000;
       return { startMs, endMs };
     });
 
-    const gapMinutes = DEFAULT_BOOKING_POLICY.betweenSessionGapMinutes;
-    const minLeadMs =
-      (DEFAULT_BOOKING_POLICY.minAcceptWindowMinutes +
-        DEFAULT_BOOKING_POLICY.bookNowPayHoldMinutes +
-        DEFAULT_BOOKING_POLICY.travelPrepMinutes) *
-      60 *
-      1000;
-    const nowMs = Date.now();
+    const gapMinutes = policy.betweenSessionGapMinutes;
+    const bookNowMaxStartMs = nowMs + policy.bookNowMaxHoursAway * 3_600_000;
+
     const days = upstream.days.map((day: any) => {
       if (!Array.isArray(day.slots) || day.slots.length === 0) return day;
-      const slots = day.slots.map((slot: any) => {
-        if (!slot.available || !slot.isoStart) return slot;
-        const slotStartMs = Date.parse(slot.isoStart);
-        if (!Number.isFinite(slotStartMs)) return slot;
-        if (slotStartMs < nowMs + minLeadMs) {
-          return { ...slot, available: false, reason: 'Past or too soon' };
-        }
-        const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
-        const overlaps = bookingWindows.some((w) =>
-          hasSessionGapConflict(slotStartMs, slotEndMs, w.startMs, w.endMs, gapMinutes),
-        );
-        return overlaps
-          ? { ...slot, available: false, reason: 'Already booked' }
-          : slot;
-      });
+      const slots = day.slots
+        .map((slot: any) => {
+          if (!slot.isoStart) return slot;
+          const slotStartMs = Date.parse(slot.isoStart);
+          if (!Number.isFinite(slotStartMs)) return slot;
+          const slotEndMs = slotStartMs + durationMinutes * 60 * 1000;
+          if (isBookNow) {
+            if (getLocalCalendarDayIndex(new Date(slotStartMs), timeZone) !== todayIdx) return null;
+            if (slotStartMs > bookNowMaxStartMs) return null;
+            if (
+              policy.allowCrossMidnightEnd !== true &&
+              getLocalCalendarDayIndex(new Date(slotEndMs - 1), timeZone) !== todayIdx
+            ) {
+              return null;
+            }
+          }
+          if (!slot.available) return slot;
+
+          const hoursAway = (slotStartMs - nowMs) / 3_600_000;
+          const effectiveMode =
+            requestedMode ??
+            (getLocalCalendarDayIndex(new Date(slotStartMs), timeZone) === todayIdx &&
+            hoursAway <= policy.bookNowMaxHoursAway
+              ? 'book_now'
+              : 'scheduled');
+          const payHoldMin =
+            effectiveMode === 'book_now'
+              ? policy.bookNowPayHoldMinutes
+              : hoursAway < 24
+                ? policy.sameDayPayHoldMinutes
+                : policy.advancePayHoldMinutes;
+          const minCutLead = policy.minAcceptWindowMinutes + payHoldMin + policy.travelPrepMinutes;
+          const requiredLeadMin =
+            effectiveMode === 'book_now'
+              ? Math.max(policy.bookNowLeadMinutes ?? DEFAULT_BOOKING_POLICY.bookNowLeadMinutes!, minCutLead)
+              : minCutLead;
+          if (slotStartMs < nowMs + requiredLeadMin * 60_000) {
+            return { ...slot, available: false, reason: 'Past or too soon', reasonCode: 'NO_NEAR_SLOT' };
+          }
+          const overlaps = bookingWindows.some((w) =>
+            hasSessionGapConflict(slotStartMs, slotEndMs, w.startMs, w.endMs, gapMinutes),
+          );
+          return overlaps
+            ? { ...slot, available: false, reason: 'Already booked', reasonCode: 'BUSY' }
+            : slot;
+        })
+        .filter(Boolean);
       const anyOpen = slots.some((s: any) => s.available);
+      const nextReasonCode = anyOpen
+        ? undefined
+        : slots.length > 0 && slots.every((s: any) => s.reasonCode === 'BUSY')
+          ? 'BUSY'
+          : isBookNow
+            ? 'NO_NEAR_SLOT'
+            : day.reasonCode || 'NO_NEAR_SLOT';
       return {
         ...day,
         status: !anyOpen && (day.status === 'available' || day.status === 'unscheduled_default')
           ? 'no_slots'
           : day.status,
-        reason: !anyOpen && !day.reason ? 'All slots on this date are booked or past.' : day.reason,
+        reason: !anyOpen && !day.reason
+          ? isBookNow
+            ? 'No instant availability today within the next window.'
+            : 'All slots on this date are booked or past.'
+          : day.reason,
+        ...(nextReasonCode ? { reasonCode: nextReasonCode } : {}),
         slots,
       };
     });
 
+    const filteredDays = isBookNow ? days.slice(0, 1) : days;
+    const nextAvailableStart =
+      filteredDays.flatMap((d: any) => d.slots || []).find((s: any) => s?.available)?.isoStart ?? null;
+    const overallReasonCode = nextAvailableStart
+      ? undefined
+      : filteredDays[0]?.reasonCode || upstream.reasonCode || (isBookNow ? 'NO_NEAR_SLOT' : 'CLOSED');
+
     return {
       ...upstream,
-      days,
+      serverTime: upstream.serverTime || now.toISOString(),
+      timezone: upstream.timezone || timeZone,
+      timeZone: upstream.timeZone || timeZone,
+      policyVersion: upstream.policyVersion || policy.policyVersion || BOOKING_POLICY_VERSION,
+      bookingMode: requestedMode ?? upstream.bookingMode ?? null,
+      nextAvailableStart,
+      ...(overallReasonCode ? { reasonCode: overallReasonCode } : {}),
+      days: filteredDays,
     };
   }
 

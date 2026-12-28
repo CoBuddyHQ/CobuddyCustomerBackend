@@ -1,11 +1,14 @@
 /**
  * Shared CoBuddy Booking Policy & Slot-Gap Rules (single source of truth).
  *
- * Locked product rules:
- * - Modes: `book_now` (near-term, online & free companions only) and
- *   `scheduled` (rolling next 7 local calendar days; offline allowed if opted-in).
+ * Locked product rules (booking-policy-v2):
+ * - Two explicit immutable modes: `book_now` (today only in configured IANA TZ,
+ *   near-term lead ~60m up to max 2h away, online & free companions only, no cross-midnight
+ *   end unless explicitly enabled) and `scheduled` (rolling today..7 local calendar days;
+ *   offline allowed if opted-in).
+ * - Never silently convert explicit `book_now` to `scheduled`.
  * - Book Now accept timer: 15 min fixed (clamped by dynamic cutoff).
- * - Same-day Scheduled (2–24h away) accept timer: up to 120 min (clamped by cutoff).
+ * - Same-day Scheduled (<24h away) accept timer: up to 120 min (clamped by cutoff).
  * - Advance Scheduled (24h–7d away) accept timer: up to 720 min (clamped by cutoff).
  * - Dynamic acceptance cutoff: `startTime - (paymentHoldMinutes + travelPrepMinutes)`.
  * - Payment hold: 10 min (Book Now) / 15 min (Same-day) / 30 min (Advance).
@@ -15,9 +18,12 @@
 export type BookingMode = 'book_now' | 'scheduled';
 
 export interface BookingPolicyConfig {
+  policyVersion?: string;
   timezone: string;
   advanceWindowDays: number;
+  bookNowLeadMinutes?: number;
   bookNowMaxHoursAway: number;
+  allowCrossMidnightEnd?: boolean;
   bookNowAcceptMinutes: number;
   sameDayAcceptMinutes: number;
   advanceAcceptMinutes: number;
@@ -30,10 +36,15 @@ export interface BookingPolicyConfig {
   durationOptionsHours: number[];
 }
 
+export const BOOKING_POLICY_VERSION = 'booking-policy-v2';
+
 export const DEFAULT_BOOKING_POLICY: BookingPolicyConfig = Object.freeze({
+  policyVersion: BOOKING_POLICY_VERSION,
   timezone: 'Asia/Kolkata',
   advanceWindowDays: 7,
+  bookNowLeadMinutes: 60,
   bookNowMaxHoursAway: 2,
+  allowCrossMidnightEnd: false,
   bookNowAcceptMinutes: 15,
   sameDayAcceptMinutes: 120,
   advanceAcceptMinutes: 720,
@@ -51,15 +62,52 @@ function posNum(value: unknown, fallback: number, min = 0, max = 10080): number 
   return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
 }
 
+export function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedDurationHours(
+  hours: number,
+  policy: BookingPolicyConfig = DEFAULT_BOOKING_POLICY,
+): boolean {
+  const allowed =
+    Array.isArray(policy.durationOptionsHours) && policy.durationOptionsHours.length > 0
+      ? policy.durationOptionsHours
+      : DEFAULT_BOOKING_POLICY.durationOptionsHours;
+  return Number.isInteger(hours) && allowed.includes(hours);
+}
+
 export function resolveBookingPolicy(systemConfig?: Record<string, any> | null): BookingPolicyConfig {
   const raw = systemConfig?.booking ?? {};
-  const rawDurations = Array.isArray(raw.durationOptionsHours)
-    ? raw.durationOptionsHours.map(Number).filter((n: number) => Number.isInteger(n) && n >= 1 && n <= 8)
+  const rawDurations: number[] = Array.isArray(raw.durationOptionsHours)
+    ? Array.from(
+        new Set<number>(
+          raw.durationOptionsHours
+            .map((v: unknown) => Number(v))
+            .filter((n: number): n is number => Number.isInteger(n) && n >= 1 && n <= 8),
+        ),
+      ).sort((a, b) => a - b)
     : [];
+  const rawTz = typeof raw.timezone === 'string' ? raw.timezone.trim() : '';
+  const timezone = rawTz && isValidTimeZone(rawTz) ? rawTz : DEFAULT_BOOKING_POLICY.timezone;
+  const bookNowMaxHoursAway = posNum(raw.bookNowMaxHoursAway, DEFAULT_BOOKING_POLICY.bookNowMaxHoursAway, 0.5, 6);
+  const rawLead = posNum(raw.bookNowLeadMinutes, DEFAULT_BOOKING_POLICY.bookNowLeadMinutes ?? 60, 15, 240);
+  const bookNowLeadMinutes = Math.round(Math.min(rawLead, bookNowMaxHoursAway * 60));
   return {
-    timezone: typeof raw.timezone === 'string' && raw.timezone.trim() ? raw.timezone.trim() : DEFAULT_BOOKING_POLICY.timezone,
+    policyVersion:
+      typeof raw.policyVersion === 'string' && raw.policyVersion.trim()
+        ? raw.policyVersion.trim()
+        : BOOKING_POLICY_VERSION,
+    timezone,
     advanceWindowDays: Math.round(posNum(raw.advanceWindowDays, DEFAULT_BOOKING_POLICY.advanceWindowDays, 1, 30)),
-    bookNowMaxHoursAway: posNum(raw.bookNowMaxHoursAway, DEFAULT_BOOKING_POLICY.bookNowMaxHoursAway, 0.5, 6),
+    bookNowLeadMinutes,
+    bookNowMaxHoursAway,
+    allowCrossMidnightEnd: raw.allowCrossMidnightEnd === true,
     bookNowAcceptMinutes: Math.round(posNum(raw.bookNowAcceptMinutes, DEFAULT_BOOKING_POLICY.bookNowAcceptMinutes, 5, 60)),
     sameDayAcceptMinutes: Math.round(posNum(raw.sameDayAcceptMinutes, DEFAULT_BOOKING_POLICY.sameDayAcceptMinutes, 10, 360)),
     advanceAcceptMinutes: Math.round(posNum(raw.advanceAcceptMinutes, DEFAULT_BOOKING_POLICY.advanceAcceptMinutes, 30, 1440)),
@@ -103,6 +151,7 @@ export function evaluateBookingTiming(
   now: Date = new Date(),
   policy: BookingPolicyConfig = DEFAULT_BOOKING_POLICY,
   requestedMode?: string | null,
+  durationHours?: number | null,
 ): { ok: true; timing: ComputedBookingTiming } | { ok: false; code: string; message: string } {
   const startMs = startDate.getTime();
   const nowMs = now.getTime();
@@ -110,8 +159,9 @@ export function evaluateBookingTiming(
     return { ok: false, code: 'PAST_TIME', message: 'Booking time must be in the future.' };
   }
 
-  const todayIdx = getLocalCalendarDayIndex(now, policy.timezone);
-  const targetIdx = getLocalCalendarDayIndex(startDate, policy.timezone);
+  const safeTz = isValidTimeZone(policy.timezone) ? policy.timezone : DEFAULT_BOOKING_POLICY.timezone;
+  const todayIdx = getLocalCalendarDayIndex(now, safeTz);
+  const targetIdx = getLocalCalendarDayIndex(startDate, safeTz);
   const dayDiff = targetIdx - todayIdx;
   if (dayDiff < 0) {
     return { ok: false, code: 'PAST_DATE', message: 'Cannot book a past date.' };
@@ -128,9 +178,43 @@ export function evaluateBookingTiming(
   const bookingMode: BookingMode =
     requestedMode === 'book_now' || requestedMode === 'scheduled'
       ? requestedMode
-      : hoursAway <= policy.bookNowMaxHoursAway
+      : dayDiff === 0 && hoursAway <= policy.bookNowMaxHoursAway
         ? 'book_now'
         : 'scheduled';
+
+  if (bookingMode === 'book_now') {
+    if (dayDiff !== 0) {
+      return {
+        ok: false,
+        code: 'BOOK_NOW_TODAY_ONLY',
+        message: 'Book Now is only available for today. Use Schedule Later for upcoming dates.',
+      };
+    }
+    if (hoursAway > policy.bookNowMaxHoursAway) {
+      return {
+        ok: false,
+        code: 'BOOK_NOW_WINDOW_EXCEEDED',
+        message: `Book Now slots must start within ${policy.bookNowMaxHoursAway} hours from now. Use Schedule Later for later times.`,
+      };
+    }
+    if (
+      durationHours !== undefined &&
+      durationHours !== null &&
+      Number.isFinite(Number(durationHours)) &&
+      Number(durationHours) > 0 &&
+      policy.allowCrossMidnightEnd !== true
+    ) {
+      const endDate = new Date(startMs + Number(durationHours) * 3_600_000);
+      const endCheckDate = new Date(endDate.getTime() - 1);
+      if (getLocalCalendarDayIndex(endCheckDate, safeTz) !== todayIdx) {
+        return {
+          ok: false,
+          code: 'CROSS_MIDNIGHT_NOT_ALLOWED',
+          message: 'Book Now sessions cannot extend past midnight. Choose a shorter duration or Schedule Later.',
+        };
+      }
+    }
+  }
 
   const paymentHoldMinutes =
     bookingMode === 'book_now'
@@ -146,17 +230,33 @@ export function evaluateBookingTiming(
         ? policy.sameDayAcceptMinutes
         : policy.advanceAcceptMinutes;
 
+  const minCutLead = policy.minAcceptWindowMinutes + paymentHoldMinutes + policy.travelPrepMinutes;
+  const requiredLead =
+    bookingMode === 'book_now'
+      ? Math.max(policy.bookNowLeadMinutes ?? DEFAULT_BOOKING_POLICY.bookNowLeadMinutes!, minCutLead)
+      : minCutLead;
+
+  if (startMs - nowMs < requiredLead * 60_000) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_LEAD_TIME',
+      message:
+        bookingMode === 'book_now'
+          ? `Book Now slots must start at least ${requiredLead} minutes from now.`
+          : `Please pick a slot at least ${requiredLead} minutes from now so acceptance, payment (${paymentHoldMinutes}m), and travel (${policy.travelPrepMinutes}m) fit safely.`,
+    };
+  }
+
   // Dynamic cutoff = startTime - (paymentHoldMinutes + travelPrepMinutes)
   const cutoffMs = startMs - (paymentHoldMinutes + policy.travelPrepMinutes) * 60_000;
   const acceptExpiresMs = Math.min(nowMs + baseAcceptMinutes * 60_000, cutoffMs);
   const availableAcceptMs = acceptExpiresMs - nowMs;
 
   if (availableAcceptMs < policy.minAcceptWindowMinutes * 60_000) {
-    const minLead = policy.minAcceptWindowMinutes + paymentHoldMinutes + policy.travelPrepMinutes;
     return {
       ok: false,
       code: 'INSUFFICIENT_LEAD_TIME',
-      message: `Please pick a slot at least ${minLead} minutes from now so acceptance, payment (${paymentHoldMinutes}m), and travel (${policy.travelPrepMinutes}m) fit safely.`,
+      message: `Please pick a slot at least ${requiredLead} minutes from now so acceptance, payment (${paymentHoldMinutes}m), and travel (${policy.travelPrepMinutes}m) fit safely.`,
     };
   }
 

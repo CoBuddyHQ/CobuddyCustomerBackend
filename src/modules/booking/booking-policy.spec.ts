@@ -1,8 +1,10 @@
 import {
+  BOOKING_POLICY_VERSION,
   DEFAULT_BOOKING_POLICY,
   bookingPaymentWindow,
   evaluateBookingTiming,
   hasSessionGapConflict,
+  isAllowedDurationHours,
   resolveBookingPolicy,
 } from './booking-policy.util';
 
@@ -116,5 +118,68 @@ describe('accepted booking payment deadline', () => {
 
   it('infers timing for old rows without a stored mode or deadline', () => {
     expect(bookingPaymentWindow({}, accepted, start).holdMinutes).toBe(10);
+  });
+});
+
+describe('booking-policy-v2 strict Book Now / IST / duration boundaries', () => {
+  it('exposes booking-policy-v2 and canonical [1,2,3] durations', () => {
+    expect(DEFAULT_BOOKING_POLICY.policyVersion).toBe(BOOKING_POLICY_VERSION);
+    expect(DEFAULT_BOOKING_POLICY.bookNowLeadMinutes).toBe(60);
+    expect(DEFAULT_BOOKING_POLICY.allowCrossMidnightEnd).toBe(false);
+    expect(isAllowedDurationHours(1)).toBe(true);
+    expect(isAllowedDurationHours(2)).toBe(true);
+    expect(isAllowedDurationHours(3)).toBe(true);
+    expect(isAllowedDurationHours(4)).toBe(false);
+    expect(isAllowedDurationHours(1.5)).toBe(false);
+    expect(isAllowedDurationHours(0)).toBe(false);
+  });
+
+  it('rejects explicit book_now for tomorrow, >2h away, <60m lead, or cross-midnight end', () => {
+    // 2026-12-27 15:00 IST = 09:30 UTC
+    const now = new Date('2026-12-27T09:30:00.000Z');
+    const in59m = new Date(now.getTime() + 59 * 60_000);
+    const in60m = new Date(now.getTime() + 60 * 60_000);
+    const in120m = new Date(now.getTime() + 120 * 60_000);
+    const in135m = new Date(now.getTime() + 135 * 60_000);
+    const tomorrow = new Date('2026-12-28T09:30:00.000Z');
+
+    const r59 = evaluateBookingTiming(in59m, now, DEFAULT_BOOKING_POLICY, 'book_now', 1);
+    expect(r59.ok).toBe(false);
+    if (!r59.ok) expect(r59.code).toBe('INSUFFICIENT_LEAD_TIME');
+
+    expect(evaluateBookingTiming(in60m, now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(true);
+    expect(evaluateBookingTiming(in120m, now, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(true);
+
+    const r135 = evaluateBookingTiming(in135m, now, DEFAULT_BOOKING_POLICY, 'book_now', 1);
+    expect(r135.ok).toBe(false);
+    if (!r135.ok) expect(r135.code).toBe('BOOK_NOW_WINDOW_EXCEEDED');
+
+    const rTmr = evaluateBookingTiming(tomorrow, now, DEFAULT_BOOKING_POLICY, 'book_now', 1);
+    expect(rTmr.ok).toBe(false);
+    if (!rTmr.ok) expect(rTmr.code).toBe('BOOK_NOW_TODAY_ONLY');
+
+    // 22:15 IST (16:45 UTC) -> 23:15 IST start (17:45 UTC) with 2h ends 01:15 IST next day
+    const lateNow = new Date('2026-12-27T16:45:00.000Z');
+    const lateStart = new Date('2026-12-27T17:45:00.000Z');
+    const rMid = evaluateBookingTiming(lateStart, lateNow, DEFAULT_BOOKING_POLICY, 'book_now', 2);
+    expect(rMid.ok).toBe(false);
+    if (!rMid.ok) expect(rMid.code).toBe('CROSS_MIDNIGHT_NOT_ALLOWED');
+
+    // 23:59 IST (18:29 UTC) -> earliest 60m later is 00:59 IST tomorrow
+    const almostMid = new Date('2026-12-27T18:29:00.000Z');
+    const nextDay = new Date(almostMid.getTime() + 60 * 60_000);
+    const rNext = evaluateBookingTiming(nextDay, almostMid, DEFAULT_BOOKING_POLICY, 'book_now', 1);
+    expect(rNext.ok).toBe(false);
+    if (!rNext.ok) expect(rNext.code).toBe('BOOK_NOW_TODAY_ONLY');
+
+    // 22:00 IST -> 23:00 IST with 1h ends exact midnight (00:00 IST) => allowed
+    const tenPm = new Date('2026-12-27T16:30:00.000Z');
+    const elevenPm = new Date('2026-12-27T17:30:00.000Z');
+    expect(evaluateBookingTiming(elevenPm, tenPm, DEFAULT_BOOKING_POLICY, 'book_now', 1).ok).toBe(true);
+  });
+
+  it('falls back safely on invalid timezone in systemConfig', () => {
+    const resolved = resolveBookingPolicy({ booking: { timezone: 'Invalid/Zone_XYZ' } });
+    expect(resolved.timezone).toBe('Asia/Kolkata');
   });
 });
