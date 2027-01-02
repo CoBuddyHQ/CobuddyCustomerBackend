@@ -48,8 +48,8 @@ describe('BookingService authoritative pricing', () => {
         activityName: 'Coffee Meetup',
         venueName: 'Customer selected venue',
         date: '2026-10-20T00:00:00.000Z',
-        time: '10:00 AM',
-        timeZone: 'UTC',
+        time: '03:30 PM',
+        timeZone: 'Asia/Kolkata',
         scheduledStart: '2026-10-20T10:00:00.000Z',
         safetyAcknowledged: true,
         durationHours: 1,
@@ -80,8 +80,8 @@ describe('BookingService authoritative pricing', () => {
         activityName: 'Coffee Meetup',
         venueName: 'Customer selected venue',
         date: '2026-10-20T00:00:00.000Z',
-        time: '10:00 AM',
-        timeZone: 'UTC',
+        time: '03:30 PM',
+        timeZone: 'Asia/Kolkata',
         scheduledStart: '2026-10-20T10:00:00.000Z',
         safetyAcknowledged: true,
         durationHours: 1,
@@ -249,8 +249,8 @@ describe('BookingService authoritative pricing', () => {
         activityName: 'Coffee Meetup',
         venueName: 'Customer selected venue',
         date: '2026-10-20T00:00:00.000Z',
-        time: '10:00 AM',
-        timeZone: 'UTC',
+        time: '03:30 PM',
+        timeZone: 'Asia/Kolkata',
         scheduledStart: '2026-10-20T10:00:00.000Z',
         safetyAcknowledged: true,
         durationHours: 1,
@@ -695,8 +695,8 @@ describe('BookingService quote drift and slot recheck', () => {
 
   it('rejects customer double-booking another companion within the 30-minute total gap window', async () => {
     const existingStart = new Date(Date.now() + 48 * 60 * 60_000);
-    existingStart.setUTCHours(9, 0, 0, 0);
-    const overlappingStart = new Date(existingStart.getTime() + 75 * 60_000); // 10:15 UTC (15 min after existing 1h session ends)
+    existingStart.setUTCHours(9, 0, 0, 0); // 14:30 IST
+    const overlappingStart = new Date(existingStart.getTime() + 75 * 60_000); // 10:15 UTC = 15:45 IST (15m gap after 1h session)
     const ymd = overlappingStart.toISOString().slice(0, 10);
     const prisma = {
       customer: { findUnique: jest.fn().mockResolvedValue({ kycStatus: 'verified' }) },
@@ -725,8 +725,8 @@ describe('BookingService quote drift and slot recheck', () => {
         activityName: 'Coffee Meetup',
         venueName: 'Third Wave Coffee',
         date: `${ymd}T00:00:00.000Z`,
-        time: '10:15 AM',
-        timeZone: 'UTC',
+        time: '03:45 PM',
+        timeZone: 'Asia/Kolkata',
         scheduledStart: overlappingStart.toISOString(),
         durationHours: 1,
         safetyAcknowledged: true,

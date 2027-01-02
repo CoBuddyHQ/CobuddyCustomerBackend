@@ -19,6 +19,20 @@ export class CompanionClientService {
   private inFlightMasterBundle: Promise<any> | null = null;
   private readonly maxCacheEntries = 200;
 
+  private cloneCached<T>(value: T): T {
+    if (value === null || value === undefined || typeof value !== 'object') {
+      return value;
+    }
+    try {
+      if (typeof structuredClone === 'function') {
+        return structuredClone(value);
+      }
+      return JSON.parse(JSON.stringify(value));
+    } catch {
+      return value;
+    }
+  }
+
   private pruneMap(map: Map<string, { data: any; expiresAt: number }>) {
     if (map.size < this.maxCacheEntries) return;
     const now = Date.now();
@@ -157,10 +171,10 @@ export class CompanionClientService {
     const cacheKey = JSON.stringify(filter || {});
     const cached = this.companionsCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
-      return cached.data;
+      return this.cloneCached(cached.data);
     }
     const existing = this.inFlightCompanions.get(cacheKey);
-    if (existing) return existing;
+    if (existing) return existing.then((res) => this.cloneCached(res));
 
     const correlationId = crypto.randomUUID();
     const primaryUrl = new URL(
@@ -191,7 +205,7 @@ export class CompanionClientService {
         const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
         this.pruneMap(this.companionsCache);
         this.companionsCache.set(cacheKey, { data: result, expiresAt: Date.now() + 45_000 });
-        return result;
+        return this.cloneCached(result);
       } catch (err: any) {
         this.logger.warn(
           `[CompanionClient] [${correlationId}] Connection/timeout error fetching companions: ${err.message}`,
@@ -213,10 +227,10 @@ export class CompanionClientService {
   async getCompanionById(companionId: string) {
     const cached = this.companionDetailCache.get(companionId);
     if (cached && cached.expiresAt > Date.now()) {
-      return cached.data;
+      return this.cloneCached(cached.data);
     }
     const existing = this.inFlightCompanionDetail.get(companionId);
-    if (existing) return existing;
+    if (existing) return existing.then((res) => this.cloneCached(res));
 
     const correlationId = crypto.randomUUID();
     const primaryUrl = `${this.companionApiUrl}/api/v1/internal/companions/${encodeURIComponent(companionId)}`;
@@ -241,7 +255,7 @@ export class CompanionClientService {
         const result = this.normalizeCompanionMediaPayload(json.data !== undefined ? json.data : json);
         this.pruneMap(this.companionDetailCache);
         this.companionDetailCache.set(companionId, { data: result, expiresAt: Date.now() + 60_000 });
-        return result;
+        return this.cloneCached(result);
       } catch (err: any) {
         if (
           err instanceof NotFoundException ||

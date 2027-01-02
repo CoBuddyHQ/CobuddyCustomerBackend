@@ -159,6 +159,16 @@ export class CreateBookingDto {
   @IsOptional()
   @IsIn(['book_now', 'scheduled'])
   bookingMode?: 'book_now' | 'scheduled';
+
+  @ApiPropertyOptional({ description: 'Server-issued availability slot ID for exact slot verification' })
+  @IsOptional()
+  @IsString()
+  slotId?: string;
+
+  @ApiPropertyOptional({ description: 'Booking policy version returned by availability endpoint' })
+  @IsOptional()
+  @IsString()
+  policyVersion?: string;
 }
 
 export class BookingPriceQuoteDto {

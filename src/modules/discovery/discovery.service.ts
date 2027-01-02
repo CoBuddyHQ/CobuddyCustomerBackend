@@ -130,9 +130,32 @@ export class DiscoveryService {
 
   async getCompanions(filter: CompanionFilterDto, customerId?: string) {
     const isScheduledMode = filter.bookingMode === 'scheduled';
+    const hasCoords =
+      filter.lat !== undefined &&
+      filter.lng !== undefined &&
+      Number.isFinite(Number(filter.lat)) &&
+      Number.isFinite(Number(filter.lng)) &&
+      Math.abs(Number(filter.lat)) <= 90 &&
+      Math.abs(Number(filter.lng)) <= 180 &&
+      !(Number(filter.lat) === 0 && Number(filter.lng) === 0);
+
+    // P0-01: Never return unrestricted global results for Book Now when GPS/venue coords are missing.
+    if (!isScheduledMode && !hasCoords) {
+      return {
+        companions: [],
+        total: 0,
+        page: filter.page || 1,
+        limit: filter.limit || 12,
+        totalPages: 1,
+        reasonCode: 'GPS_REQUIRED',
+        message: 'Enable location or select a public venue to find nearby companions.',
+      };
+    }
+
+    const rawRadius = filter.maxDistance ?? filter.radiusKm;
     const effectiveRadius =
       !isScheduledMode
-        ? (filter.maxDistance ?? filter.radiusKm ?? (filter.lat !== undefined && filter.lng !== undefined ? 5 : undefined))
+        ? Math.min(10, Math.max(1, Number.isFinite(Number(rawRadius)) && Number(rawRadius) > 0 ? Number(rawRadius) : 5))
         : undefined;
     const [data, blocked] = await Promise.all([
       this.fetchCompanionsFromService({
@@ -157,20 +180,23 @@ export class DiscoveryService {
           })
         : Promise.resolve([]),
     ]);
+    // P0-05: Never mutate shared cached discovery objects during customer-specific filtering.
     if (data?.companions && Array.isArray(data.companions)) {
       const blockedIds = customerId ? new Set(blocked.map((b) => b.blockedId)) : new Set<string>();
-      data.companions = data.companions.filter((c: any) => {
+      const filteredCompanions = data.companions.filter((c: any) => {
         if (blockedIds.has(c.id)) return false;
         if (isScheduledMode) {
           return c?.acceptsScheduled !== false;
         }
         return c?.isOnline !== false && c?.isBookable !== false;
       });
-      if (typeof data.total === 'number') {
-        data.total = data.companions.length;
-      }
+      return {
+        ...data,
+        companions: filteredCompanions,
+        total: typeof data.total === 'number' ? filteredCompanions.length : filteredCompanions.length,
+      };
     }
-    return data;
+    return data && typeof data === 'object' ? { ...data } : data;
   }
 
   async getFeaturedCompanions(customerId?: string) {
@@ -183,7 +209,8 @@ export class DiscoveryService {
           })
         : Promise.resolve([]),
     ]);
-    const allCompanions = (Array.isArray(data.companions) ? data.companions : []).filter(
+    const rawList = Array.isArray(data?.companions) ? [...data.companions] : [];
+    const allCompanions = rawList.filter(
       (c: any) => c?.isOnline !== false && c?.isBookable !== false,
     );
     const topRated = allCompanions.filter((c: any) => (c.rating ?? 0) >= 4.8);

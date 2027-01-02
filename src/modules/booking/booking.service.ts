@@ -324,6 +324,9 @@ export class BookingService {
       actorId?: string;
       endedByActorType?: string;
       endedByActorId?: string;
+      acceptExpiresAt?: string;
+      policyVersion?: string;
+      deliveryStatus?: string;
     },
   ) {
     const [customer, bundle] = await Promise.all([
@@ -445,6 +448,11 @@ export class BookingService {
       ...(booking.platformFee !== undefined ? { platformFeeAmount: booking.platformFee } : {}),
       ...(booking.baseTotal !== undefined ? { companionNetAmount: booking.baseTotal } : {}),
       ...(booking.paymentStatus ? { paymentStatus: booking.paymentStatus } : { paymentStatus: 'unpaid' }),
+      ...(booking.bookingMode ? { bookingMode: booking.bookingMode } : {}),
+      ...(options?.acceptExpiresAt ? { acceptExpiresAt: options.acceptExpiresAt } : {}),
+      ...(booking.paymentDueAt ? { paymentDueAt: new Date(booking.paymentDueAt).toISOString() } : {}),
+      ...(options?.policyVersion ? { policyVersion: options.policyVersion } : {}),
+      ...(options?.deliveryStatus ? { deliveryStatus: options.deliveryStatus } : {}),
       ...(options?.cancelReason ? { cancelReason: options.cancelReason } : {}),
     };
   }
@@ -558,22 +566,34 @@ export class BookingService {
         'A valid scheduled start time is required.',
       );
     }
+    const timeStr = dto.time;
+    const activityTitle = dto.activityName;
+    const liveBundle = pricing._bundle;
+    const bookingPolicy = resolveBookingPolicy(liveBundle?.systemConfig);
+    // P0-07: Validate booking date/time against the authoritative venue timezone
+    // (default Asia/Kolkata), never failing because the customer device is abroad/UTC.
+    const authoritativeTimeZone = bookingPolicy.timezone || 'Asia/Kolkata';
     this.assertLocalScheduleMatches(
       startDate,
       dto.date,
       dto.time,
-      dto.timeZone,
+      authoritativeTimeZone,
     );
     if (startDate.getTime() <= Date.now()) {
       throw new BadRequestException(
         'Selected booking time is in the past. Please choose a future time slot.',
       );
     }
-
-    const timeStr = dto.time;
-    const activityTitle = dto.activityName;
-    const liveBundle = pricing._bundle;
-    const bookingPolicy = resolveBookingPolicy(liveBundle?.systemConfig);
+    if (
+      dto.policyVersion &&
+      bookingPolicy.policyVersion &&
+      dto.policyVersion !== bookingPolicy.policyVersion
+    ) {
+      throw new ConflictException({
+        message: 'Booking policy was updated. Please refresh available slots before confirming.',
+        code: 'POLICY_CHANGED',
+      });
+    }
     if (!isAllowedDurationHours(durationHours, bookingPolicy)) {
       throw new BadRequestException({
         message: `Booking duration must be one of: ${bookingPolicy.durationOptionsHours.join(', ')} hour(s).`,
@@ -721,7 +741,7 @@ export class BookingService {
       }
     }
 
-    // Fail-closed live availability check for Book Now (and vacation/override check for Scheduled).
+    // P0-06: Fail-closed live availability check matching slotId/isoStart (not display time alone).
     if (this.companionClient?.getCompanionAvailability) {
       let availFailed = false;
       const availRes = await this.companionClient
@@ -741,24 +761,44 @@ export class BookingService {
         );
       }
       const dayEntry = Array.isArray(availRes?.days) ? availRes.days[0] : null;
-      if (dayEntry) {
-        const blockedStatuses = ['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'];
-        if (blockedStatuses.includes(dayEntry.status)) {
-          throw new ConflictException(
-            dayEntry.reason || 'Selected time slot is no longer available.',
-          );
+      if (!dayEntry) {
+        throw new ConflictException({
+          message: 'No live availability returned for the selected date.',
+          code: 'SLOT_EXPIRED',
+        });
+      }
+      const blockedStatuses = ['vacation', 'blocked_date', 'day_off', 'offline', 'no_slots'];
+      if (blockedStatuses.includes(dayEntry.status)) {
+        throw new ConflictException({
+          message: dayEntry.reason || 'Selected time slot is no longer available.',
+          code: dayEntry.reasonCode || 'NO_NEAR_SLOT',
+        });
+      }
+      const daySlots = Array.isArray(dayEntry.slots) ? dayEntry.slots : [];
+      if (daySlots.length === 0) {
+        throw new ConflictException({
+          message: dayEntry.reason || 'No open slots remain for the selected date and duration.',
+          code: dayEntry.reasonCode || 'NO_NEAR_SLOT',
+        });
+      }
+      const targetStartMs = startDate.getTime();
+      const matchedSlot = daySlots.find((s: any) => {
+        if (dto.slotId && s.slotId && s.slotId === dto.slotId) {
+          return true;
         }
-        const matchedSlot = Array.isArray(dayEntry.slots)
-          ? dayEntry.slots.find(
-              (s: any) =>
-                String(s.time || '').trim().toUpperCase() === timeStr.trim().toUpperCase(),
-            )
-          : null;
-        if (Array.isArray(dayEntry.slots) && dayEntry.slots.length > 0 && (!matchedSlot || !matchedSlot.available)) {
-          throw new ConflictException(
-            matchedSlot?.reason || 'Selected time slot is no longer available.',
-          );
+        if (s.isoStart) {
+          const sMs = Date.parse(s.isoStart);
+          if (Number.isFinite(sMs) && Math.abs(sMs - targetStartMs) <= 60_000) {
+            return true;
+          }
         }
+        return false;
+      });
+      if (!matchedSlot || !matchedSlot.available) {
+        throw new ConflictException({
+          message: matchedSlot?.reason || 'Selected time slot is no longer available.',
+          code: matchedSlot?.reasonCode || 'SLOT_EXPIRED',
+        });
       }
     }
 
@@ -781,6 +821,7 @@ export class BookingService {
           existingDuplicate,
           customerId,
           bookingTiming,
+          { venueLat: venueMeta.lat, venueLng: venueMeta.lng, slotId: dto.slotId, policyVersion: bookingPolicy.policyVersion },
         );
       return {
         ...this.buildBookingResponse(existingDuplicate),
@@ -789,6 +830,8 @@ export class BookingService {
         paymentHoldMinutes: bookingTiming.paymentHoldMinutes,
         betweenSessionGapMinutes: gapMinutes,
         companionRequestStatus: companionRequestStatus ? 'sent' : 'unavailable',
+        deliveryStatus: companionRequestStatus ? 'delivered' : 'delivery_failed',
+        retryAvailable: !companionRequestStatus,
       };
     }
 
@@ -797,7 +840,7 @@ export class BookingService {
       const generatedRef = generateShortBookingRef();
       try {
         booking = await this.prisma.$transaction(async (tx) => {
-          const created = await tx.customerBooking.create({
+          return tx.customerBooking.create({
             data: {
               bookingRef: generatedRef,
               bookingMode: bookingTiming.bookingMode,
@@ -831,23 +874,6 @@ export class BookingService {
               status: 'pending',
             },
           });
-
-          // Create notification
-          await tx.customerNotification.create({
-            data: {
-              customerId,
-              title: 'Booking Request Sent',
-              description: `Your request (${generatedRef}) to ${dto.companionName || 'companion'} has been sent.`,
-              category: 'request',
-              icon: 'calendar-clock',
-              iconColor: '#D4AF37',
-              route: 'BookingDetailScreen',
-              stack: 'BookingsTab',
-              routeParams: { bookingId: created.id },
-            },
-          });
-
-          return created;
         });
         break;
       } catch (err) {
@@ -859,21 +885,46 @@ export class BookingService {
     }
 
     this.logger.log('Booking request and server-calculated price were stored.');
-    void this.fcmService?.sendToCustomer(customerId, {
-      title: 'Booking Request Sent',
-      body: `Your request (${booking.bookingRef || booking.id}) to ${dto.companionName || 'your companion'} has been sent.`,
-      category: 'booking',
-      route: 'BookingDetailScreen',
-      stack: 'BookingsTab',
-      routeParams: { bookingId: booking.id },
-    }).catch(() => undefined);
 
-    // Return the dispatch outcome so the app cannot claim the companion received
-    // the request when the cross-service call failed.
+    // P0-08: Wait for Companion Backend delivery acknowledgement BEFORE creating
+    // or sending any "Booking Request Sent" notification to the customer.
     const companionRequestStatus =
-      await this.notifyCompanionBackendOfNewBooking(booking, customerId, bookingTiming);
+      await this.notifyCompanionBackendOfNewBooking(booking, customerId, bookingTiming, {
+        venueLat: venueMeta.lat,
+        venueLng: venueMeta.lng,
+        slotId: dto.slotId,
+        policyVersion: bookingPolicy.policyVersion,
+      });
 
-    // S2S Sync to Admin Backend
+    const deliveryStatus = companionRequestStatus ? 'delivered' : 'delivery_failed';
+    await this.prisma.customerNotification?.create?.({
+      data: {
+        customerId,
+        title: companionRequestStatus ? 'Booking Request Sent' : 'Request Delivery Pending',
+        description: companionRequestStatus
+          ? `Your request (${booking.bookingRef}) was delivered to ${dto.companionName || 'companion'}.`
+          : `Your booking (${booking.bookingRef}) is saved, but delivery to ${dto.companionName || 'companion'} is delayed. Retry is available.`,
+        category: 'request',
+        icon: companionRequestStatus ? 'calendar-clock' : 'alert-circle-outline',
+        iconColor: companionRequestStatus ? '#D4AF37' : '#F59E0B',
+        route: 'BookingDetailScreen',
+        stack: 'BookingsTab',
+        routeParams: { bookingId: booking.id },
+      },
+    }).catch?.(() => undefined);
+
+    if (companionRequestStatus) {
+      void this.fcmService?.sendToCustomer(customerId, {
+        title: 'Booking Request Sent',
+        body: `Your request (${booking.bookingRef || booking.id}) was delivered to ${dto.companionName || 'your companion'}.`,
+        category: 'booking',
+        route: 'BookingDetailScreen',
+        stack: 'BookingsTab',
+        routeParams: { bookingId: booking.id },
+      }).catch(() => undefined);
+    }
+
+    // S2S Sync to Admin Backend (including bookingMode, deadlines, policyVersion, deliveryStatus)
     if (this.companionClient) {
       const client = this.companionClient;
       const calcDurationMs = (booking.durationHours || 1) * 60 * 60 * 1000;
@@ -884,6 +935,9 @@ export class BookingService {
         cityId: venueMeta.cityId,
         cityName: vCity || undefined,
         customer: venueMeta.customer,
+        acceptExpiresAt: bookingTiming.acceptExpiresAt.toISOString(),
+        policyVersion: bookingPolicy.policyVersion,
+        deliveryStatus,
       })
         .then((syncPayload) => client.syncBookingToAdmin(syncPayload))
         .catch(() => {});
@@ -896,6 +950,8 @@ export class BookingService {
       paymentHoldMinutes: bookingTiming.paymentHoldMinutes,
       betweenSessionGapMinutes: gapMinutes,
       companionRequestStatus: companionRequestStatus ? 'sent' : 'unavailable',
+      deliveryStatus,
+      retryAvailable: !companionRequestStatus,
     };
   }
 
@@ -3216,6 +3272,7 @@ export class BookingService {
     booking: any,
     customerId: string,
     timing?: ComputedBookingTiming,
+    extra?: { venueLat?: number; venueLng?: number; slotId?: string; policyVersion?: string },
   ): Promise<boolean> {
     const [customer, completedSessions] = await Promise.all([
       this.prisma.customer.findUnique({
@@ -3272,6 +3329,10 @@ export class BookingService {
       venueType: booking.venueType || 'UNVERIFIED',
       venueMeetingPoint: booking.meetingPoint || '',
       venueLandmark: booking.landmark || '',
+      ...(typeof extra?.venueLat === 'number' && Number.isFinite(extra.venueLat) ? { venueLat: extra.venueLat } : {}),
+      ...(typeof extra?.venueLng === 'number' && Number.isFinite(extra.venueLng) ? { venueLng: extra.venueLng } : {}),
+      ...(extra?.slotId ? { slotId: extra.slotId } : {}),
+      ...(extra?.policyVersion ? { policyVersion: extra.policyVersion } : {}),
       proposedStart: startDate.toISOString(),
       proposedEnd: endDate.toISOString(),
       durationMinutes: Math.round((booking.durationHours || 1) * 60),

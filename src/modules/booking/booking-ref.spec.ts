@@ -88,6 +88,11 @@ describe('Short unique bookingRef generation, sanitization & backfill', () => {
     const yyyy = futureDate.getUTCFullYear();
     const mm = String(futureDate.getUTCMonth() + 1).padStart(2, '0');
     const dd = String(futureDate.getUTCDate()).padStart(2, '0');
+    // 14:00 IST = 08:30 UTC
+    const startIso = new Date(Date.UTC(yyyy, futureDate.getUTCMonth(), futureDate.getUTCDate(), 8, 30, 0)).toISOString();
+    companionClientMock.getCompanionAvailability.mockResolvedValue({
+      days: [{ date: `${yyyy}-${mm}-${dd}`, status: 'available', slots: [{ slotId: 'comp-1:slot', time: '02:00 PM', isoStart: startIso, available: true }] }],
+    });
 
     const result = await service.createBooking('cust-1', {
       companionId: 'comp-1',
@@ -96,8 +101,8 @@ describe('Short unique bookingRef generation, sanitization & backfill', () => {
       activityName: 'Coffee Meetup',
       date: `${yyyy}-${mm}-${dd}`,
       time: '14:00',
-      timeZone: 'UTC',
-      scheduledStart: new Date(Date.UTC(yyyy, futureDate.getUTCMonth(), futureDate.getUTCDate(), 14, 0, 0)).toISOString(),
+      timeZone: 'Asia/Kolkata',
+      scheduledStart: startIso,
       durationHours: 1,
       venueName: 'Third Wave Coffee',
       safetyAcknowledged: true,
